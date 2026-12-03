@@ -12,7 +12,6 @@ import (
 // Library (SSNQT on X). A new agent fails TestEveryAgentInLibrary until it
 // gets a target or a line here.
 var noLibrary = map[string]string{
-	"claude-science":    "not looked at (#5897)",
 	"openchamber":       "not looked at (#5897)",
 	"mothx":             "not looked at (#5897)",
 	"penguin":           "not looked at (#5897)",
@@ -32,14 +31,14 @@ var noLibrary = map[string]string{
 	"ante":              "not looked at (#5897)",
 	"astrbot":           "not looked at (#5897)",
 	"qwenpaw":           "not looked at (#5897)",
-	"openclaw":          "not looked at (#5897)",
 	"pencil":            "not looked at (#5897)",
 	"openpencil":        "not looked at (#5897)",
 	"newmax":            "not looked at (#5897)",
+	"popagent":          "has its own MCP servers and skills folder settings, not looked at (#5897)",
 	"raycast":           "not looked at (#5897)",
 	"kirocrew":          "not looked at (#5897)",
 	"t3code":            "not looked at (#5897)",
-	"openmausbot":       "not looked at (#5897)",
+	"orca":              "runs Codex and Claude Code, which have their own",
 	"snow":              "not looked at (#5897)",
 	"aionui":            "not looked at (#5897)",
 	"cherrystudio":      "not looked at (#5897)",
@@ -51,7 +50,7 @@ var noLibrary = map[string]string{
 	"paimon":            "not looked at (#5897)",
 	"shelley":           "not looked at (#5897)",
 	"kun":               "not looked at (#5897)",
-	"dim":               "not looked at (#5897)",
+	"nowledge-mem":      "a memory app: its own AI only, no skills or MCP servers of an agent's",
 	"open-code-review":  "a review CLI with its own fixed tools, not a coding agent; whether it reads skills or MCP not looked at",
 }
 

@@ -618,6 +618,19 @@ type ModelPref struct {
 	// Tier is the model's own speed, as SetModelTier: "" usual, "priority"
 	// or "ultrafast".
 	Tier *string `json:"tier,omitempty"`
+	// Override is the reasoning levels the model takes, in place of its
+	// vendor's list's (#8107), as `magpie model spec --reasoning-override`
+	// takes them: none gives the vendor's back
+	Override *[]string `json:"override,omitempty"`
+	// FastOffered, set, is SetModelFastOffered's word: true for a model
+	// that serves Fast though its vendor's list offers no tier
+	FastOffered *bool `json:"fastOffered,omitempty"`
+	// Upstream is the provider at OpenRouter the model is sent to, as
+	// SetModelUpstream takes it: "" for OpenRouter's own choice
+	Upstream *string `json:"upstream,omitempty"`
+	// Proxy is the model's own way out, as SetModelProxy takes it: "" for
+	// the provider's
+	Proxy *string `json:"proxy,omitempty"`
 }
 
 // SetModelPrefs makes the changes to a provider's models, by model id, as
@@ -634,6 +647,17 @@ func SetModelPrefs(pid string, prefs map[string]ModelPref) error {
 	err := func() error {
 		for _, model := range slices.Sorted(maps.Keys(prefs)) {
 			m, ref := prefs[model], pid+"/"+model
+			// the levels it takes first: those it keeps are of them
+			if m.Override != nil {
+				if err := set(setModelEffortOverride(ref, *m.Override)); err != nil {
+					return err
+				}
+			}
+			if m.FastOffered != nil {
+				if err := set(setModelFastOffered(ref, *m.FastOffered)); err != nil {
+					return err
+				}
+			}
 			if m.Name != nil {
 				if err := set(setModelName(ref, *m.Name)); err != nil {
 					return err
@@ -684,6 +708,18 @@ func SetModelPrefs(pid string, prefs map[string]ModelPref) error {
 			// nor is its speed, which the gateway reads for each request
 			if m.Tier != nil {
 				if _, err := setModelTier(ref, *m.Tier); err != nil {
+					return err
+				}
+			}
+			// nor is its upstream at OpenRouter, read for each request
+			if m.Upstream != nil {
+				if _, err := setModelUpstream(ref, *m.Upstream); err != nil {
+					return err
+				}
+			}
+			// nor is its proxy, read for each request (modelproxy.go)
+			if m.Proxy != nil {
+				if _, err := setModelProxy(ref, *m.Proxy); err != nil {
 					return err
 				}
 			}
@@ -920,8 +956,11 @@ func Labels(es []Entry) []string { return LabelsFor("", es) }
 // agent's narrow menu wants names plain while another's wants the
 // provider), else by the one for every agent. "" is every agent's.
 func LabelsFor(agent string, es []Entry) []string {
-	out := make([]string, len(es))
 	mode := suffixModeOf(heldSettings(), agent)
+	if mode == SuffixID {
+		return idLabels(es)
+	}
+	out := make([]string, len(es))
 	plain := mode == SuffixOff
 	own := mode == SuffixOwn
 	// models and groups by name: a group is told apart by its "· routing
@@ -953,6 +992,30 @@ func LabelsFor(agent string, es []Entry) []string {
 		k := strings.ToLower(name)
 		if e.Group == "" && models[k] == 1 || e.Group != "" && models[k] == 0 && groups[k] == 1 {
 			out[i] = name
+		}
+	}
+	return out
+}
+
+// idLabels are Labels by the ids models are asked for by (SuffixID,
+// #8645: "codex/gpt-5.5", not "GPT-5.5 · ChatGPT"), a routing group's
+// too, "auto/sol" or "group/<id>". A name the user gave a model is still
+// that name as they wrote it, over the setting, as the issue asked; but
+// for one the list has twice, or as another's id, which is named by its
+// id too.
+func idLabels(es []Entry) []string {
+	out := make([]string, len(es))
+	n := map[string]int{}
+	for _, e := range es {
+		n[strings.ToLower(e.ID)]++
+		if e.Default != "" {
+			n[strings.ToLower(e.Name)]++
+		}
+	}
+	for i, e := range es {
+		out[i] = e.ID
+		if e.Default != "" && e.Name != "" && n[strings.ToLower(e.Name)] == 1 {
+			out[i] = e.Name
 		}
 	}
 	return out
@@ -994,15 +1057,17 @@ func (e Entry) Thinks() bool { return e.Reasoning || len(e.Efforts) > 0 }
 
 // The ways the agents' lists name models (SuffixMode): every name with its
 // provider's after it, as by default; all but the names the user gave
-// models (#92); or none (#335).
+// models (#92); none (#335); or each model by its id instead of its name
+// (#8645).
 const (
 	SuffixOn  = "on"
 	SuffixOwn = "own"
 	SuffixOff = "off"
+	SuffixID  = "id"
 )
 
-// SuffixMode is how the agents' lists name models: SuffixOn, SuffixOwn or
-// SuffixOff.
+// SuffixMode is how the agents' lists name models: SuffixOn, SuffixOwn,
+// SuffixOff or SuffixID.
 func SuffixMode() string { return suffixModeOf(settings.Load(), "") }
 
 // SuffixModeFor is how the lists of the agent of that id name models: its
@@ -1026,11 +1091,13 @@ func suffixKey(agent string) string {
 func suffixModeOf(s settings.Settings, agent string) string {
 	if agent != "" {
 		switch m := s.AgentSuffix[suffixKey(agent)]; m {
-		case SuffixOn, SuffixOwn, SuffixOff:
+		case SuffixOn, SuffixOwn, SuffixOff, SuffixID:
 			return m
 		}
 	}
 	switch {
+	case s.IDNames:
+		return SuffixID
 	case s.PlainNames:
 		return SuffixOff
 	case s.PlainOwnNames:
@@ -1040,7 +1107,7 @@ func suffixModeOf(s settings.Settings, agent string) string {
 }
 
 // SetAgentSuffix gives the agent of that id a Provider in model names of
-// its own, mode (SuffixOn, SuffixOwn or SuffixOff), over the one for every
+// its own, mode (SuffixOn, SuffixOwn, SuffixOff or SuffixID), over the one for every
 // agent; "" takes it away, and the agent follows that one again. The
 // agents are told when it changes.
 func SetAgentSuffix(agent, mode string) error {
@@ -1049,9 +1116,9 @@ func SetAgentSuffix(agent, mode string) error {
 		return errors.New("no agent")
 	}
 	switch mode {
-	case "", SuffixOn, SuffixOwn, SuffixOff:
+	case "", SuffixOn, SuffixOwn, SuffixOff, SuffixID:
 	default:
-		return fmt.Errorf("provider in model names: on, own, off or \"\" for every agent's, not %q", mode)
+		return fmt.Errorf("provider in model names: on, own, off, id or \"\" for every agent's, not %q", mode)
 	}
 	s := settings.Load()
 	if s.AgentSuffix[agent] == mode {
@@ -1074,23 +1141,29 @@ func SetAgentSuffix(agent, mode string) error {
 }
 
 // SetSuffixMode has the agents' model lists name models as mode says (see
-// Labels), and the agents told when it changes.
+// Labels), and the agents told when it changes. SuffixID keeps the mode it
+// is set over (IDNames beside PlainNames and PlainOwnNames), so turning it
+// off in Settings' Advanced gives the names back as they were; any other
+// mode turns it off.
 func SetSuffixMode(mode string) error {
-	plain, own := false, false
+	s := settings.Load()
+	plain, own, ids := s.PlainNames, s.PlainOwnNames, false
 	switch mode {
 	case SuffixOn:
+		plain, own = false, false
 	case SuffixOwn:
-		own = true
+		plain, own = false, true
 	case SuffixOff:
-		plain = true
+		plain, own = true, false
+	case SuffixID:
+		ids = true
 	default:
-		return fmt.Errorf("provider in model names: on, own or off, not %q", mode)
+		return fmt.Errorf("provider in model names: on, own, off or id, not %q", mode)
 	}
-	s := settings.Load()
-	if s.PlainNames == plain && s.PlainOwnNames == own {
+	if s.PlainNames == plain && s.PlainOwnNames == own && s.IDNames == ids {
 		return nil
 	}
-	s.PlainNames, s.PlainOwnNames = plain, own
+	s.PlainNames, s.PlainOwnNames, s.IDNames = plain, own, ids
 	if err := settings.Save(s); err != nil {
 		return err
 	}
@@ -1220,8 +1293,13 @@ func ServesModel(p Provider, model string) bool { return p.serves(model) }
 // vendor's name, and what a reply says answered is compared with it, so a
 // model asked for by the name the vendor serves it under is not read as
 // another one.
+//
+// A relay's effort family offered as one model (effort_variants.go) is
+// asked for by the id of its default effort, as a request with no effort
+// is (Provider.SentIDAt): the Test button and the key check try the id the
+// relay lists.
 func UpstreamName(p Provider, model string) string {
-	return UpstreamNameIn(settings.Load().Wires(), p.ID, model)
+	return UpstreamNameAsIn(settings.Load().Wires(), p.ID, model, p.SentIDAt(model, ""))
 }
 
 // UpstreamNameIn is UpstreamName over a settings' ModelWires already read,
@@ -1317,6 +1395,11 @@ func SentNameOnIn(wires map[string]string, pid, account, model, effort string) s
 		if own := modelIDsOf(pid).ownOf(model); own != model {
 			return UpstreamNameAsIn(wires, pid, own, antigravitySentID(account, own, effort))
 		}
+	}
+	if account != "antigravity" {
+		// a relay's effort family goes out as the id of the effort sent
+		// (effort_variants.go), as the gateway asked for it
+		return UpstreamNameAsIn(wires, pid, model, SentIDOf(pid, model, effort))
 	}
 	return UpstreamNameAsIn(wires, pid, model, antigravitySentID(account, model, effort))
 }

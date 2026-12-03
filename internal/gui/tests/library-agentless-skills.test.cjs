@@ -26,7 +26,7 @@ const fixture = (st) => ({
   agents: st.gateway ? [{ id: "claude", name: "Claude Code", icon: "claudecode-color", skills: `${HOME}/.claude/skills`, mcp: `${HOME}/.claude.json`, instructions: `${HOME}/.claude/CLAUDE.md` }] : [],
   instructions: {
     agents: st.gateway ? [{ agent: "claude", name: "Claude Code", on: false, file: `${HOME}/.claude/CLAUDE.md` }] : [],
-    sets: [{ id: "default", name: "", active: true, text: "Be brief." }],
+    sets: [{ id: "default", name: "", on: true, text: "Be brief." }],
   },
   skills: [{ name: "pdf", description: "PDFs", kind: "github", agents: [], source: "https://github.com/owner/repo/tree/main/pdf" }],
   foundSkills: st.gateway ? [{ name: "agent-own", description: "Own", agents: ["claude"] }] : [],
@@ -120,7 +120,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         // Skills: the skill, who takes it, and nothing of agents
         await pick(page, w("Skills"));
-        await page.waitForFunction(() => !!document.querySelector("#view-library .lib-row"));
+        await page.waitForFunction(() => !!document.querySelector("#view-library .lib-row:not(.lib-hub)"));
         assert.equal(await tabName(v), w("Skills"));
         assert.equal((await v.locator(".lib-intro").first().textContent()).trim(), w("A magpie on another computer that adds this one as a provider, with Use its skills and prompts on, takes these skills and gives them to its agents."), where);
         assert.ok((await v.textContent()).includes("pdf"), `${where}: the skill isn't listed`);

@@ -2,7 +2,9 @@
 // model what in them is worth remembering: a preference the user stated,
 // a rule learned from a correction, a fact of the project the code
 // doesn't say. What it finds waits in memory as a candidate (To review)
-// until the user keeps it; nothing it proposes reaches an agent before.
+// until the user keeps it or a second conversation proposes it again
+// (memory.Save); nothing it proposes reaches an agent before. With Keep
+// switched on, what it finds is in use at once.
 //
 // It runs when switched on (State.On), on sessions quiet for Quiet, each
 // once for what it held when read: a session that goes on is read again
@@ -34,6 +36,7 @@ import (
 	"github.com/yetone/magpie/internal/lastgood"
 	"github.com/yetone/magpie/internal/memory"
 	"github.com/yetone/magpie/internal/sessions"
+	"github.com/yetone/magpie/internal/usage"
 )
 
 // Complete sends one request to model, asked to reason at effort ("" the
@@ -84,6 +87,9 @@ type State struct {
 	// Effort is the reasoning level the model is asked at, reading and
 	// tidying, fitted to its own levels as it is sent; "" its default
 	Effort string `json:"effort,omitempty"`
+	// Keep saves what is found in use (active) at once, not To review;
+	// still inferred, so the tidy and retention treat it as before (#8712)
+	Keep bool `json:"keep,omitempty"`
 	// Since is when it was switched on or the range picked, less the
 	// range: older sessions aren't read. Zero with All
 	Since time.Time `json:"since,omitzero"`
@@ -96,10 +102,16 @@ type State struct {
 	LastModel string    `json:"lastModel,omitempty"`
 	Read      int       `json:"read,omitempty"`
 	Added     int       `json:"added,omitempty"`
-	Error     string    `json:"error,omitempty"`
+	// Kept is the last run's Added saved in use (Keep was on), not To
+	// review, so the row says which they were
+	Kept  bool   `json:"kept,omitempty"`
+	Error string `json:"error,omitempty"`
 	// Left is how many were due and not read when the last run ended:
 	// stopped, failed or past PerRun
 	Left int `json:"left,omitempty"`
+	// Reads is the reading the Done marks were made by (reads): marks
+	// an older one made of an agent it read wrong are dropped
+	Reads int `json:"reads,omitempty"`
 	// Dream is the nightly tidy switched on (dream.go), DreamSince when
 	Dream      bool      `json:"dream,omitempty"`
 	DreamSince time.Time `json:"dreamSince,omitzero"`
@@ -110,6 +122,13 @@ type State struct {
 	DreamError string          `json:"dreamError,omitempty"`
 	Changes    []memory.Change `json:"changes,omitempty"`
 	Undone     bool            `json:"undone,omitempty"`
+	// Swept is the last untouched import a tidy showed the model, in id
+	// order: the next tidy goes on after it, and "" starts from the
+	// first (#8754)
+	Swept string `json:"swept,omitempty"`
+	// SweepChunks caps the requests a tidy spends on untouched imports;
+	// 0 is sweepChunks (20)
+	SweepChunks int `json:"sweepChunks,omitempty"`
 }
 
 // Path is distill.json; a variable for tests.
@@ -117,8 +136,8 @@ var Path = func() string { return appdir.Join(appdir.Config(), "distill.json") }
 
 var (
 	now  = time.Now
-	list = func() []sessions.Session { return sessions.List(Listed) }
-	read = sessions.TranscriptOf
+	list = listed
+	read = transcriptOf
 	// running is held through a run in this process, and the file lock
 	// across magpies
 	running sync.Mutex
@@ -262,6 +281,13 @@ func SetEffort(effort string) (State, error) {
 	return change(func(s *State) { s.Effort = effort })
 }
 
+// SetKeep picks whether what is found is in use at once (on) or waits
+// To review until kept or proposed again from another conversation (off,
+// the default). What waits already stays where it is.
+func SetKeep(on bool) (State, error) {
+	return change(func(s *State) { s.Keep = on })
+}
+
 // efforts are the levels SetEffort takes (gateway's effortRank).
 var efforts = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 
@@ -317,6 +343,7 @@ func runUpTo(ctx context.Context, auto string, complete Complete, limit int) (Re
 	if model == "" {
 		model = auto
 	}
+	reread(&st)
 	var res ran
 	var runErr error
 	if model == "" {
@@ -329,9 +356,11 @@ func runUpTo(ctx context.Context, auto string, complete Complete, limit int) (Re
 	}
 	_, err = change(func(s *State) {
 		s.Last, s.LastModel, s.Read, s.Added, s.Error, s.Left = now().UTC(), model, res.Read, res.Added, "", res.left
+		s.Kept = st.Keep
 		if runErr != nil {
 			s.Error = runErr.Error()
 		}
+		reread(s)
 		if s.Done == nil {
 			s.Done = map[string]time.Time{}
 		}
@@ -357,6 +386,33 @@ type ran struct {
 	left int
 }
 
+// listed are the latest Listed conversations as the Sessions page lists
+// them: the agents' own files and the sessions only magpie's gateway
+// recorded (WorkBuddy's, an agent's on another computer), each once
+// (sessions.GatewayKeys). Reading only the files left every agent seen
+// only through the gateway out of memory (bxgz233 on X: 1000+ WorkBuddy
+// sessions, none read).
+func listed() []sessions.Session {
+	native := sessions.List(Listed)
+	keys := map[string]bool{}
+	for _, s := range native {
+		for _, k := range sessions.GatewayKeys(s) {
+			keys[k] = true
+		}
+	}
+	all := sessions.MergeExternal(native, usage.ListedGateway(keys, Listed))
+	return all[:min(len(all), Listed)]
+}
+
+// transcriptOf reads s where it is kept: a gateway-only session from what
+// the gateway recorded of it, any other from its agent's file.
+func transcriptOf(s sessions.Session) (sessions.Transcript, error) {
+	if s.Gateway {
+		return sessions.GatewayTranscript(s.Agent, s.ID)
+	}
+	return sessions.TranscriptOf(s)
+}
+
 // forget says a read session's mark, its last turn at, can go: the
 // session is older than since, so it is never read again, or older than
 // keepMarks and than every session listed (oldest), so it was deleted or
@@ -377,7 +433,7 @@ func due(st State, t time.Time) ([]sessions.Session, time.Time) {
 			oldest = s.Last
 		}
 		switch {
-		case s.Agent == Agent, s.Gateway, s.ReadOnly, !s.Transcript,
+		case s.Agent == Agent, !s.Transcript,
 			s.ParentSession != "",
 			t.Sub(s.Last) < Quiet, s.Last.Before(st.Since):
 			continue
@@ -392,6 +448,30 @@ func due(st State, t time.Time) ([]sessions.Session, time.Time) {
 }
 
 func key(s sessions.Session) string { return s.Agent + "/" + s.ID }
+
+// reads is how sessions are read; each step names the agents read wrong
+// before it, whose sessions are read again. 1: WorkBuddy's turns, each
+// its context and the user's words in one block, were read as context
+// whole, so every session had no turns and was marked done unread
+// (bxgz233 on X).
+const reads = 1
+
+var rereadAgents = []string{"workbuddy", "workbuddy-ai", "codebuddy"}
+
+// reread drops the Done marks a reading older than reads made of the
+// agents it read wrong.
+func reread(s *State) {
+	if s.Reads >= reads {
+		return
+	}
+	for k := range s.Done {
+		agent, _, _ := strings.Cut(k, "/")
+		if slices.Contains(rereadAgents, agent) {
+			delete(s.Done, k)
+		}
+	}
+	s.Reads = reads
+}
 
 func run(ctx context.Context, st State, model, effort string, complete Complete, limit int) (ran, error) {
 	r := ran{done: map[string]time.Time{}}
@@ -430,7 +510,7 @@ func run(ctx context.Context, st State, model, effort string, complete Complete,
 		}
 		r.Read++
 		r.done[key(s)] = s.Last
-		r.Added += keep(parse(reply), s, proj, said(tr))
+		r.Added += keep(parse(reply), s, proj, said(tr), st.Keep)
 	}
 	return r, nil
 }
@@ -471,7 +551,9 @@ func cut(s string, max int) string {
 func cutBytes(s string) string { return strings.ToValidUTF8(s, "") }
 
 // known are the memories the model is shown, so it proposes none of them
-// again: the active and waiting ones everyone has, and the project's.
+// again: the ones in use everyone has, and the project's. The ones waiting
+// To review aren't shown: one proposed again from another conversation is
+// what confirms it (memory.Save, #8712), and shown, it never was.
 func known(proj *memory.Project) []string {
 	ms, _, err := memory.All()
 	if err != nil {
@@ -479,7 +561,7 @@ func known(proj *memory.Project) []string {
 	}
 	var out []string
 	for _, m := range ms {
-		if m.Status != memory.Active && m.Status != memory.Candidate {
+		if m.Status != memory.Active {
 			continue
 		}
 		if m.Scope == memory.Global || proj != nil && m.Scope == "project:"+proj.Key {
@@ -531,6 +613,8 @@ Keep only what stays true beyond this conversation and that a later assistant co
 
 Each item rests on words the user wrote in this conversation: quote them exactly. Leave out what only the assistant said, such as rules it follows from its own instructions or notes.
 
+Keep the user's hedging in the text ("for now", "maybe", "I think") rather than turning a tentative remark into a firm rule.
+
 A rule or convention of one project belongs in the project's own instruction files and docs, which the user keeps up to date, not here: leave it out unless it is about how this user works everywhere. Never keep an item that disagrees with what the project's files say in the conversation.
 
 Leave out: the task itself and its progress, anything about this conversation alone, code details visible in the repository, what the project's instruction files or docs say, secrets (keys, tokens, passwords), and anything already in "Already known". When nothing is worth keeping, answer [].
@@ -579,12 +663,14 @@ func parse(reply string) []found {
 	return out
 }
 
-// keep saves what was found as candidates, each from s, and counts the
-// new ones. Each rests on words the user wrote (in their, as bare gives
-// it): one without is the assistant's own instructions or notes said back,
-// or made up, and is dropped. A kind not known is a fact; a project scope
-// without a project is everyone's.
-func keep(fs []found, s sessions.Session, proj *memory.Project, their string) int {
+// keep saves what was found as candidates, or in use at once with active
+// (State.Keep), each from s, and counts the new ones. Each rests on words
+// the user wrote (in their, as bare gives it): one without is the
+// assistant's own instructions or notes said back, or made up, and is
+// dropped. A kind not known is a fact; a project scope
+// without a project is everyone's, and a scope not said is the kind's
+// (memory.DefaultScope).
+func keep(fs []found, s sessions.Session, proj *memory.Project, their string, active bool) int {
 	n := 0
 	for i, f := range fs {
 		if i >= MaxPerSession {
@@ -602,10 +688,23 @@ func keep(fs []found, s sessions.Session, proj *memory.Project, their string) in
 			kind = memory.Fact
 		}
 		scope, p := memory.Global, (*memory.Project)(nil)
-		if strings.EqualFold(strings.TrimSpace(f.Scope), "project") && proj != nil {
-			scope, p = "project:"+proj.Key, proj
+		switch strings.ToLower(strings.TrimSpace(f.Scope)) {
+		case "global":
+		case "project":
+			if proj != nil {
+				scope = "project:" + proj.Key
+			}
+		default:
+			// none said: by kind, as memory_save keeps it
+			scope = memory.DefaultScope(kind, proj)
+		}
+		if scope != memory.Global {
+			p = proj
 		}
 		why, status := cut(strings.TrimSpace(f.Why), 300), memory.Candidate
+		if active {
+			status = memory.Active
+		}
 		src := &memory.Source{Agent: s.Agent, Session: s.ID, Dir: s.Cwd, Quote: cut(strings.TrimSpace(f.Quote), 300)}
 		_, added, err := memory.Save(memory.Input{Text: &text, Kind: &kind, Scope: &scope, Why: &why, Status: &status}, memory.FromInferred, src, p)
 		if err == nil && added {
@@ -618,8 +717,12 @@ func keep(fs []found, s sessions.Session, proj *memory.Project, their string) in
 // Keep runs Run first after first, then every interval, until ctx ends,
 // and Dream after it when one is due (Dreams); auto gives the automatic
 // model at each run. Each tick applies memory's retention first
-// (memory.Prune), distilling on or off.
-func Keep(ctx context.Context, first, interval time.Duration, auto func() string, complete Complete) {
+// (memory.Prune), distilling on or off. serves, when not nil, says
+// whether complete can be sent anything now: a magpie beside the one
+// serving the gateway leaves the reading and the tidy to that one, which
+// runs Keep too, rather than writing its own failure into distill.json
+// every hour (#7399).
+func Keep(ctx context.Context, first, interval time.Duration, auto func() string, complete Complete, serves func() bool) {
 	t := time.NewTimer(first)
 	defer t.Stop()
 	for {
@@ -633,6 +736,9 @@ func Keep(ctx context.Context, first, interval time.Duration, auto func() string
 		// by agents leave candidates and archived ones too
 		if _, err := memory.Prune(); err != nil {
 			log.Println("memory: retention:", err)
+		}
+		if serves != nil && !serves() {
+			continue
 		}
 		// switched off (the default): nothing to read, nor a model to
 		// ask. auto picks one from every provider's models, and that
@@ -649,4 +755,12 @@ func Keep(ctx context.Context, first, interval time.Duration, auto func() string
 			}
 		}
 	}
+}
+
+// sweepCap is how many requests a tidy spends on untouched imports.
+func (s State) sweepCap() int {
+	if s.SweepChunks > 0 {
+		return s.SweepChunks
+	}
+	return sweepChunks
 }

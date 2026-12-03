@@ -68,6 +68,8 @@ const callCacheVersion = "calls-v15"
 // (gemini-4-argon-d) is its model's (GeminiDeployment).
 // zcode 3: a call names its session as a request does, without the sess_
 // prefix (zcodeBareID), so the gateway's record of it pairs with it.
+// zcode 4: a call to a provider the user added at the gateway's address
+// is the gateway's, and left out (zcodeGateway).
 // agy 1: a call names the model its conversation's database names for its
 // step (agyStepModels).
 // pi 1, raft 1, cindy 2: a pi-subagents subagent's calls are its own
@@ -75,7 +77,10 @@ const callCacheVersion = "calls-v15"
 // lead's (piSubagentsRead).
 // agy 2, antigravity 2: a call carries its time to the first token and
 // how long it took, from its step's row (stepTimesOf).
-var callParseVersions = map[string]int{"agy": 2, "antigravity": 2, "cindy": 2, "codex": 3, "pi": 1, "raft": 1, "zcode": 3}
+// antigravity 3: a call the vendor's response id names counts once by it,
+// in whichever conversation's database it is (antigravityCallID): a
+// subagent's call was its own and its parent's.
+var callParseVersions = map[string]int{"agy": 2, "antigravity": 3, "cindy": 2, "codex": 3, "pi": 1, "raft": 1, "zcode": 4}
 
 // CallCacheVersion is callCacheVersion and callParseVersions, for a cache
 // of what is made of the calls (usage's requests-v1.bin and heatmap): a
@@ -124,16 +129,14 @@ func resetCalls() {
 	callSwept = time.Time{}
 	callGeneration++
 	resetOCCalls()
-	// ZCode's listing and WorkBuddy's gateway ids name another HOME's files
-	// and models.json: a read after a Reset() would otherwise hand back
-	// sources that are not here. Both are stamped, so the stale stamp alone
-	// would miss; clearing them makes a new HOME read its own
+	// ZCode's listing names another HOME's files: a read after a Reset()
+	// would otherwise hand back sources that are not here. It is stamped,
+	// so the stale stamp alone would miss; clearing it makes a new HOME read
+	// its own. WorkBuddy's gateway ids are kept by models.json's path
+	// (filememo), which a new HOME changes.
 	zcCallList.Lock()
 	zcCallList.stamp, zcCallList.files = "", nil
 	zcCallList.Unlock()
-	wbGateway.Lock()
-	wbGateway.byPath = nil
-	wbGateway.Unlock()
 }
 
 func pruneCalls(files []file) {
@@ -200,10 +203,12 @@ func pruneCalls(files []file) {
 	for _, f := range files {
 		shards[hashHead(f.path)+".gob"] = true
 	}
+	// what a file gone on its own held stays in Usage (kept_gone.go)
+	hold := keepGone(root, on, shards)
 	sweepCallPacks(root, on)
 	entries, _ := os.ReadDir(root)
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() || hold[e.Name()] {
 			continue
 		}
 		orphan := strings.HasSuffix(e.Name(), ".gob") && !shards[e.Name()] ||
@@ -268,11 +273,8 @@ func keepCalls(path string, st *callFile) {
 // in callFiles needs an entry here, in lineCallReaders or in
 // resumeCallReaders, or its calls are never read.
 var wholeCallReaders = map[string]func(file) (*callFile, bool){
-	"opencode":     readOpenCodeCalls,
-	"zcode":        readZCodeCalls,
-	"workbuddy":    readWorkBuddyCalls,
-	"workbuddy-ai": readWorkBuddyCalls,
-	"codebuddy":    readWorkBuddyCalls, // #1779
+	"opencode": readOpenCodeCalls,
+	"zcode":    readZCodeCalls,
 	// #1605
 	"minimax-code": readMiniMaxCalls,
 	"agy":          readAgyCalls,         // #2097
@@ -309,12 +311,16 @@ type lineCallReader struct {
 // lineCallReaders are the agents in callSources, beside callFiles' own,
 // whose calls are each one line of a file only appended to.
 var lineCallReaders = map[string]lineCallReader{
-	"kimi":  {kimiCallsBegin, kimiCallLine, nil},         // #1607
-	"pi":    {piCallsBegin, readPiCallLine, piCallsKept}, // #1951
-	"raft":  {piCallsBegin, readPiCallLine, piCallsKept},
-	"cindy": {piCallsBegin, readPiCallLine, piCallsKept},
-	"omp":   {piCallsBegin, readPiCallLine, piCallsKept},
-	"grok":  {grokCallsBegin, grokCallLine, grokCallsKept}, // #4423
+	"kimi":         {kimiCallsBegin, kimiCallLine, nil},         // #1607
+	"pi":           {piCallsBegin, readPiCallLine, piCallsKept}, // #1951
+	"raft":         {piCallsBegin, readPiCallLine, piCallsKept},
+	"cindy":        {piCallsBegin, readPiCallLine, piCallsKept},
+	"stepcode":     {piCallsBegin, readPiCallLine, stepcodeCallsKept},
+	"omp":          {piCallsBegin, readPiCallLine, piCallsKept},
+	"grok":         {grokCallsBegin, grokCallLine, grokCallsKept}, // #4423
+	"workbuddy":    {buddyCallsBegin, buddyCallLine, buddyCallsKept},
+	"workbuddy-ai": {buddyCallsBegin, buddyCallLine, buddyCallsKept},
+	"codebuddy":    {buddyCallsBegin, buddyCallLine, buddyCallsKept},
 }
 
 // callLock is the lock a file's calls are read under, so that two readers
@@ -609,11 +615,16 @@ type callDiskState struct {
 	PiCwd               string
 	PiSince             time.Time
 	PiProvider, PiModel string
+	PiStepTimes         bool
 	// Grok Build's carry (grokCallCarry), flat: GrokOn when there is one
 	GrokOn    bool
 	GrokSince time.Time
 	GrokModel string
 	GrokAsked string
+	// Buddy apps' carry, including the models.json used to exclude gateway calls
+	BuddyOn          bool
+	BuddyLast        string
+	BuddyModelsStamp string
 }
 
 func diskCallState(s *callFile) callDiskState {
@@ -624,10 +635,13 @@ func diskCallState(s *callFile) callDiskState {
 		d.Dsh, _ = json.Marshal(s.Dsh)
 	}
 	if p := s.Pi; p != nil {
-		d.PiOn, d.PiHeader, d.PiCwd, d.PiSince, d.PiProvider, d.PiModel = true, p.Header, p.Cwd, p.Since, p.Provider, p.Model
+		d.PiOn, d.PiHeader, d.PiCwd, d.PiSince, d.PiProvider, d.PiModel, d.PiStepTimes = true, p.Header, p.Cwd, p.Since, p.Provider, p.Model, p.StepTimes
 	}
 	if g := s.Grok; g != nil {
 		d.GrokOn, d.GrokSince, d.GrokModel, d.GrokAsked = true, g.Since, g.Model, g.Asked
+	}
+	if b := s.Buddy; b != nil {
+		d.BuddyOn, d.BuddyLast, d.BuddyModelsStamp = true, b.Last, b.ModelsStamp
 	}
 	return d
 }
@@ -642,10 +656,13 @@ func (s callDiskState) restore() *callFile {
 		}
 	}
 	if s.PiOn {
-		st.Pi = &piCarry{s.PiHeader, s.PiCwd, s.PiSince, s.PiProvider, s.PiModel}
+		st.Pi = &piCarry{s.PiHeader, s.PiCwd, s.PiSince, s.PiProvider, s.PiModel, s.PiStepTimes}
 	}
 	if s.GrokOn {
 		st.Grok = &grokCallCarry{Since: s.GrokSince, Model: s.GrokModel, Asked: s.GrokAsked}
+	}
+	if s.BuddyOn {
+		st.Buddy = &buddyCallCarry{Last: s.BuddyLast, ModelsStamp: s.BuddyModelsStamp}
 	}
 	return st
 }
@@ -678,7 +695,17 @@ func (k *frameBuffer) frame() *callFrame {
 	return &k.f
 }
 
-func loadCalls(f file) *callFile {
+func loadCalls(f file) *callFile { return readCallFrames(f, false) }
+
+// loadGoneCalls is what magpie last read of a session file that is gone,
+// by whichever parser read it: nothing reads the file again, so a shard an
+// older callParseVersions wrote is the only record of what it spent, and
+// its numbers beat none (keepGone).
+func loadGoneCalls(f file) *callFile { return readCallFrames(f, true) }
+
+// readCallFrames reads f's cached calls; anyParser takes frames an older
+// parser of f's agent wrote too.
+func readCallFrames(f file, anyParser bool) *callFile {
 	var in io.Reader
 	if sf, err := os.Open(callCachePath(f.path)); err == nil {
 		defer sf.Close()
@@ -722,7 +749,7 @@ func loadCalls(f file) *callFile {
 			return nil
 		}
 		frame := k.frame()
-		if decodeFrame(data, frame) != nil || frame.State.Path != f.path || frame.State.Agent != f.agent || frame.State.Parser != callParseVersions[f.agent] {
+		if decodeFrame(data, frame) != nil || frame.State.Path != f.path || frame.State.Agent != f.agent || !anyParser && frame.State.Parser != callParseVersions[f.agent] {
 			return nil
 		}
 		if st != nil && frame.State.Off < st.Off {

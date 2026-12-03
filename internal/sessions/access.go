@@ -251,6 +251,7 @@ func Found() []string {
 	add("pi", PiDir())
 	add("raft", filepath.Join(SlockDir(), "agents"))
 	add("cindy", cindySessionDirs()...)
+	add("stepcode", filepath.Join(StepCodeDir(), "sessions"), stepcodeSessionDir())
 	add("zcode", zcodeDB())
 	add("dsh", filepath.Join(DshDir(), "sessions"))
 	add("cline", ClineSessionDir())
@@ -266,6 +267,8 @@ func Found() []string {
 	add("hermes", HermesDirs()...)
 	add("alma", almaDB())
 	add("openmausbot", ombDB())
+	add("catpaw", catpawDB())
+	add("dim", dimDB())
 	add("liveagent", liveagentSessions())
 	add("minimax-code", minimaxSessions())
 	kimi := []string{kimiSessions()}

@@ -7,7 +7,9 @@ import (
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/backup"
+	"github.com/yetone/magpie/internal/library"
 	"github.com/yetone/magpie/internal/profile"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // An agent's field that sync wrote over a value picked on this computer,
@@ -50,6 +52,14 @@ func noticeOwn(st *state, here map[string]string) {
 // hashed to tell a change, so a pick of an own field is no change to push
 // and the server's value of one is no change to bring.
 func withoutOwn(b backup.Bundle, own map[string]bool) backup.Bundle {
+	if own[settingsOwn] && b.Providers != nil {
+		ps := make([]provider.Provider, len(b.Providers))
+		for i, p := range b.Providers {
+			ps[i] = provider.WithoutSettings(p)
+		}
+		b.Providers = ps
+	}
+	b.Library = b.Library.Leaving(libOf(own)...)
 	if len(own) == 0 || b.Agents == nil {
 		return b
 	}
@@ -84,6 +94,81 @@ func withHere(own map[string]bool, here []string) map[string]bool {
 	return out
 }
 
+// settingsOwn, in an own set, is every provider's settings, kept on this
+// computer (Config.ProviderSettingsHere). Like an agent kept here, it is
+// made for each sync and never kept in Own; the state keeps whether the
+// last sync had it (Settings). No agent field is named so.
+const settingsOwn = "\x00providerSettings"
+
+// withSettings is own with the providers' settings in it, when on.
+func withSettings(own map[string]bool, on bool) map[string]bool {
+	if !on {
+		return own
+	}
+	out := maps.Clone(own)
+	if out == nil {
+		out = map[string]bool{}
+	}
+	out[settingsOwn] = true
+	return out
+}
+
+// libOwn, in an own set, names a part of the library kept on this
+// computer (Config.Skills, MCP): libOwn+library.PartSkills and so on. As
+// settingsOwn, it is made for each sync and never kept in Own; the state
+// keeps the parts the last sync left out (LibHere).
+const libOwn = "\x00library:"
+
+// withLib is own with the library's parts off in it.
+func withLib(own map[string]bool, off []string) map[string]bool {
+	if len(off) == 0 {
+		return own
+	}
+	out := maps.Clone(own)
+	if out == nil {
+		out = map[string]bool{}
+	}
+	for _, p := range off {
+		out[libOwn+p] = true
+	}
+	return out
+}
+
+// libOf is the library's parts own keeps here, in library.Parts' order.
+func libOf(own map[string]bool) []string {
+	var off []string
+	for _, p := range library.Parts {
+		if own[libOwn+p] {
+			off = append(off, p)
+		}
+	}
+	return off
+}
+
+// turnedOn is the library's parts the last sync left out (was) that
+// this one syncs (off being what it leaves out now).
+func turnedOn(was, off []string) []string {
+	var on []string
+	for _, p := range was {
+		if !slices.Contains(off, p) {
+			on = append(on, p)
+		}
+	}
+	return on
+}
+
+// fillLibrary gives merged's library this computer's of each part it
+// syncs that merged leaves out: a file whose only writers left that part
+// out carries none of it (library.Bundle.Without), and an empty list there
+// would read as every one removed.
+func fillLibrary(merged *backup.Bundle, local backup.Bundle, off []string) {
+	for _, p := range library.Parts {
+		if !slices.Contains(off, p) && merged.Library.Leaves(p) && local.Library != nil {
+			merged.Library = merged.Library.With(p, local.Library)
+		}
+	}
+}
+
 // isOwn is whether field k is in own: by itself, or as its agent's.
 func isOwn(own map[string]bool, k string) bool {
 	if own[k] {
@@ -108,9 +193,37 @@ func hashesOwn(b backup.Bundle, own map[string]bool) map[string]string {
 }
 
 // keepServersOwn puts the server's values of this computer's own fields
-// back into the agents a sync takes up from here: they never go up.
-func keepServersOwn(merged *backup.Bundle, remote backup.Bundle, own map[string]bool) {
-	if len(own) == 0 {
+// back into part p (agents or providers) that a sync takes up from here:
+// they never go up. A provider the server doesn't have goes up with this
+// computer's settings, the ones another computer takes for it.
+func keepServersOwn(merged *backup.Bundle, remote backup.Bundle, own map[string]bool, p string) {
+	if p == "providers" && own[settingsOwn] {
+		theirs := map[string]provider.Provider{}
+		for _, r := range remote.Providers {
+			theirs[r.ID] = r
+		}
+		ps := slices.Clone(merged.Providers)
+		for i, m := range ps {
+			if r, ok := theirs[m.ID]; ok {
+				ps[i] = provider.WithSettingsOf(m, r)
+			}
+		}
+		merged.Providers = ps
+	}
+	if p == "library" && merged.Library != nil {
+		// the server's skills or servers go on as they were for the
+		// others; a file with no such part (an older magpie's, or one
+		// only computers leaving it out wrote) says it is left out, so a
+		// computer that syncs it puts its own in rather than taking none
+		for _, part := range libOf(own) {
+			if r := remote.Library; r != nil && !r.Leaves(part) {
+				merged.Library = merged.Library.Leaving(part).With(part, r)
+			} else {
+				merged.Library = merged.Library.Leaving(part)
+			}
+		}
+	}
+	if p != "agents" || len(own) == 0 {
 		return
 	}
 	a := maps.Clone(merged.Agents)

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"maps"
@@ -63,6 +64,21 @@ type shelfEntry struct {
 	TUI        bool            `json:"tui,omitempty"`
 	Appended   bool            `json:"appended,omitempty"`
 	Cache      shelfEntryCache `json:"cache"`
+	Lean       bool            `json:"lean,omitempty"`
+	// the calls whose lines the session has (savedSession.lines), and its
+	// run's count of them; none in a file a magpie before them wrote: such
+	// a session is resumed for its next turn as before, and a request
+	// answering a call made in it is told whole to a new Claude Code
+	Lines   []shelfEntryLine `json:"lines,omitempty"`
+	LineSeq int              `json:"lineSeq,omitempty"`
+}
+
+// shelfEntryLine is a callLine as the file has it, by its call's id.
+type shelfEntryLine struct {
+	Call string `json:"call"`
+	UUID string `json:"uuid"`
+	Seq  int    `json:"seq"`
+	Told string `json:"told,omitempty"`
 }
 
 type shelfEntryCache struct {
@@ -83,6 +99,7 @@ var shelfRead sync.Map
 // left on disk when it ends.
 func (b *subscriptionBridge) keepShelf() {
 	b.mu.Lock()
+	b.waitCancelled(context.Background(), "")
 	for key, run := range b.idle {
 		if run.idleKey == key {
 			b.shelve(run)
@@ -98,8 +115,18 @@ func (b *subscriptionBridge) keepShelf() {
 		}
 		e := shelfEntry{Session: s.session, Sessions: s.sessions, Owner: s.owner, Conv: s.conv, Key: s.key,
 			Behind: s.behind, BehindTurn: s.behindTurn, BehindLine: s.behindLine, BehindMsg: s.behindMsg,
-			At: s.at, Until: s.until, TUI: s.tui, Appended: s.appended,
+			At: s.at, Until: s.until, TUI: s.tui, Appended: s.appended, Lean: s.lean,
 			Cache: shelfEntryCache{s.cachePrefix.count, s.cachePrefix.floor, s.cachePrefix.ttl}}
+		lines, seq := s.savedLines()
+		for id, l := range newestLines(lines, linesMost) {
+			if l.uuid != "" { // a call whose line wasn't read has no place to cut at
+				e.Lines = append(e.Lines, shelfEntryLine{Call: id, UUID: l.uuid, Seq: l.seq, Told: l.told})
+			}
+		}
+		if len(e.Lines) > 0 {
+			e.LineSeq = seq
+			slices.SortFunc(e.Lines, func(a, b shelfEntryLine) int { return a.Seq - b.Seq })
+		}
 		for name := range s.tools {
 			e.Tools = append(e.Tools, name)
 		}
@@ -193,7 +220,21 @@ func (e shelfEntry) saved() *savedSession {
 	}
 	s := &savedSession{session: e.Session, sessions: e.Sessions, owner: e.Owner, conv: e.Conv, key: e.Key,
 		behind: e.Behind, behindTurn: e.BehindTurn, behindLine: e.BehindLine, behindMsg: e.BehindMsg,
-		at: e.At, until: e.Until, tui: e.TUI, appended: e.Appended, cachePrefix: cachePrefix{e.Cache.Count, e.Cache.Floor, e.Cache.TTL}}
+		at: e.At, until: e.Until, tui: e.TUI, appended: e.Appended, lean: e.Lean, cachePrefix: cachePrefix{e.Cache.Count, e.Cache.Floor, e.Cache.TTL}}
+	// a line with no uuid has no place to cut at, and a count below its
+	// lines' is a misreading: neither is taken
+	for _, l := range e.Lines {
+		if l.Call == "" || l.UUID == "" || l.Seq <= 0 || l.Seq > e.LineSeq || len(s.lines) >= linesMost {
+			continue
+		}
+		if s.lines == nil {
+			s.lines = map[string]callLine{}
+		}
+		s.lines[l.Call] = callLine{uuid: l.UUID, seq: l.Seq, told: l.Told}
+	}
+	if s.lines != nil {
+		s.lineSeq = e.LineSeq
+	}
 	if len(e.Tools) > 0 {
 		s.tools = map[string]bool{}
 		for _, name := range e.Tools {
@@ -248,6 +289,64 @@ func quotaShelfFor(owner, msg string, now time.Time) time.Duration {
 	return min(max(d+quotaShelfMargin, idleLongest), quotaShelfLongest)
 }
 
+// A replacement request can arrive while the cancelled request is still
+// cutting its transcript or rewinding its process. Only requests for the
+// same history wait; shutdown waits for all cancellations already observed.
+type cancelTurn struct {
+	ctx  context.Context
+	key  string
+	done chan struct{}
+}
+
+func (b *subscriptionBridge) watchCancel(ctx context.Context, key string) (*cancelTurn, error) {
+	if key == "" {
+		return nil, ctx.Err()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.waitCancelled(ctx, key); err != nil {
+		return nil, err
+	}
+	c := &cancelTurn{ctx: ctx, key: key, done: make(chan struct{})}
+	if b.cancelTurns == nil {
+		b.cancelTurns = make(map[*cancelTurn]struct{})
+	}
+	b.cancelTurns[c] = struct{}{}
+	return c, nil
+}
+
+func (b *subscriptionBridge) finishCancel(c *cancelTurn) {
+	if c != nil {
+		b.mu.Lock()
+		delete(b.cancelTurns, c)
+		close(c.done)
+		b.mu.Unlock()
+	}
+}
+
+// waitCancelled is called with b.mu held and returns with it held.
+func (b *subscriptionBridge) waitCancelled(ctx context.Context, key string) error {
+	for ctx.Err() == nil {
+		var wait chan struct{}
+		for c := range b.cancelTurns {
+			if (key == "" || c.key == key) && c.ctx.Err() != nil {
+				wait = c.done
+				break
+			}
+		}
+		if wait == nil {
+			break
+		}
+		b.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+		}
+		b.mu.Lock()
+	}
+	return ctx.Err()
+}
+
 // keepForReset shelves the session of run, whose turn of req was refused
 // for the limit of owner's account before any of its reply (relay, msg
 // the refusal's words), as the conversation stood before that turn: a
@@ -263,20 +362,27 @@ func quotaShelfFor(owner, msg string, now time.Time) time.Duration {
 // (rewound) and not gone on with since, or one with the client's own
 // cache marks, as no branch is cut of one.
 func (b *subscriptionBridge) keepForReset(run *subscriptionRun, req *Request, owner, msg string) {
-	key, since := nextTurn(req, owner)
-	if key == "" {
+	b.keepBeforeTurn(run, req, owner, msg, "")
+}
+
+// keepBeforeTurn saves a separate transcript ending before the request.
+// A cancellation needs the ordinary shelf lifetime and a verified cut.
+func (b *subscriptionBridge) keepBeforeTurn(run *subscriptionRun, req *Request, owner, msg, cancelledKey string) {
+	if key, _ := nextTurn(req, owner); key == "" || cancelledKey != "" && key != cancelledKey {
 		return
 	}
 	run.mu.Lock()
 	sid, sessions, tools := run.sessionID, slices.Clone(run.sessions), maps.Clone(run.tools)
 	skip := run.closed || run.rewound && !run.replied || run.clientMarks || run.rewinding != nil
+	skip = skip || cancelledKey != "" && cancelledKey != run.backKey
 	fromLen, backLine, backMsg := run.fromLen, run.backLine, run.backMsg
-	tui, appended, prefix := run.tui, run.appended, run.cachePrefix
+	fromKey, backKey := run.fromKey, run.backKey
+	tui, appended, prefix, lean := run.tui, run.appended, run.cachePrefix, run.lean
 	run.mu.Unlock()
 	if skip || sid == "" || len(sessions) == 0 {
 		return
 	}
-	var cut string
+	var cut, took string
 	var err error
 	switch {
 	case fromLen > 0:
@@ -288,23 +394,51 @@ func (b *subscriptionBridge) keepForReset(run *subscriptionRun, req *Request, ow
 			}
 			return int(fromLen)
 		})
+		took = fromKey
+	case cancelledKey != "":
+		// The TUI pastes the prompt, so its native user row doesn't carry
+		// the bridge UUID. Only the completed preceding reply proves H.
+		if backMsg == "" {
+			return
+		}
+		cut, err = cutSessionWhere(sessions, sid, "completed reply "+backMsg, func(b []byte, _ bool) int {
+			return cutAfterReply(b, backMsg, true)
+		})
+		took = backKey
 	case backLine != "" || backMsg != "":
 		cut, err = cutReply(sessions, sid, backLine, backMsg)
+		took = backKey
 	default:
 		return
 	}
 	if err != nil {
-		log.Printf("claude: the session of a turn refused for the account's limit couldn't be cut before the turn (%v); the turn asked again is told the whole conversation", err)
+		log.Printf("claude: the session couldn't be cut before the interrupted turn (%v); the turn asked again is told the whole conversation", err)
 		return
 	}
+	// the turn as the run took it: past Claude Code's local reply, a
+	// cancelled user message is in it, and the turn asked again is told it
+	// (#3808)
+	key, since := turnFrom(req, owner, took)
 	conv := ""
 	if keys := conversationKeys(owner, req.Messages[:len(req.Messages)-len(since)]); len(keys) > 0 {
 		conv = keys[len(keys)-1]
 	}
 	now := time.Now()
 	s := &savedSession{session: cut, sessions: sessions, owner: owner, conv: conv, key: key, tools: tools,
-		at: now, until: onWall(now.Add(quotaShelfFor(owner, msg, now))), tui: tui, appended: appended, cachePrefix: prefix}
+		at: now, tui: tui, appended: appended, cachePrefix: prefix, lean: lean}
+	// the calls whose lines the copy has: the turn's own were cut off
+	if lines, seq := run.keptLines(); len(lines) > 0 {
+		s.lines, s.lineSeq = linesIn(lines, sessions, cut), seq
+	}
+	if cancelledKey == "" {
+		s.until = onWall(now.Add(quotaShelfFor(owner, msg, now)))
+	}
 	b.mu.Lock()
+	if cancelledKey != "" && (run.handed || b.stopping) {
+		b.mu.Unlock()
+		s.discard()
+		return
+	}
 	if old := b.shelf[key]; old != nil {
 		go old.discard()
 	}
@@ -312,6 +446,10 @@ func (b *subscriptionBridge) keepForReset(run *subscriptionRun, req *Request, ow
 	b.shelfTimer(s)
 	b.trimShelf()
 	b.mu.Unlock()
+	if cancelledKey != "" {
+		log.Printf("claude: the cancelled turn left its session cut before the turn for a replacement request")
+		return
+	}
 	log.Printf("claude: a turn refused for the account's limit leaves its conversation's session, cut before the turn, for the turn asked again until %s", heldClock(s.until, now))
 }
 
