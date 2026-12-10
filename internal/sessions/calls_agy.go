@@ -93,9 +93,28 @@ func t3AgyDirsIn(base string) []string {
 	return out
 }
 
+// agySessionDirs are the folders whose conversations the Sessions page
+// lists: agy's own (AgyDir) and each isolated account Cindy gives agy
+// (cindyAgyDirs). The latter are read only, as their account state belongs
+// to Cindy, and only while Cindy's sessions are read too: what is in them
+// is Cindy's (cindyRan).
+func agySessionDirs() []string {
+	if !Reads("cindy") {
+		return []string{AgyDir()}
+	}
+	return append([]string{AgyDir()}, cindyAgyDirs()...)
+}
+
+// agyCallOnlyDirs are ACP folders outside the CLI's resumable sessions:
+// the default ACP server's folder (#8355) and each T3 Code profile's
+func agyCallOnlyDirs() []string {
+	dirs := []string{filepath.Join(filepath.Dir(AgyDir()), "antigravity-acp")}
+	return append(dirs, t3AgyDirs()...)
+}
+
 // agyDataDirs are the folders agy keeps conversations in on this computer:
-// its own (AgyDir) and each T3 Code profile's (t3AgyDirs).
-func agyDataDirs() []string { return append([]string{AgyDir()}, t3AgyDirs()...) }
+// those the Sessions page lists (agySessionDirs) and its ACP call sources
+func agyDataDirs() []string { return append(agySessionDirs(), agyCallOnlyDirs()...) }
 
 // agyCallFiles are each conversation's transcript_full.jsonl, in every
 // folder agy keeps them in (agyDataDirs). A file's size and time take in
@@ -106,7 +125,17 @@ func agyCallFiles() []file {
 		return nil
 	}
 	var out []file
-	for _, d := range agyDataDirs() {
+	for i, d := range agySessionDirs() {
+		fs := agyTranscripts(d)
+		if i > 0 {
+			prefix := cindyAgyPrefix(d)
+			for j := range fs {
+				fs[j].key = "agy:" + prefix + strings.TrimPrefix(fs[j].key, "agy:")
+			}
+		}
+		out = append(out, fs...)
+	}
+	for _, d := range agyCallOnlyDirs() {
 		out = append(out, agyTranscripts(d)...)
 	}
 	for i := range out {
@@ -324,7 +353,7 @@ func agyCall(st *callFile, s agyStep) (Call, bool) {
 	if err != nil {
 		return Call{}, false
 	}
-	c := Call{Agent: "agy", Time: t, Session: st.Session, Tokens: Tokens{Input: *s.Input, Output: *s.Output}}
+	c := Call{Agent: "agy", Time: t, Session: st.Session, File: st.Path, Tokens: Tokens{Input: *s.Input, Output: *s.Output}}
 	if s.CacheRead != nil {
 		c.CacheRead = *s.CacheRead
 	}

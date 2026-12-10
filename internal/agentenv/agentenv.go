@@ -63,6 +63,9 @@ var Vars = []string{
 	"MOTHX_DIR",
 	// Kiro Crew's CLI search path adds $BUN_INSTALL/bin
 	"BUN_INSTALL",
+	// the package caches the MCP check reads a runner's server from
+	// (library/mcp_scan.go): npm's (npx), bun's and uv's
+	"NPM_CONFIG_CACHE", "BUN_INSTALL_CACHE_DIR", "UV_CACHE_DIR",
 	// Shelley's socket ($SHELLEY_SOCKET), which magpie tells it through
 	"SHELLEY_SOCKET",
 	// PenguinHarness's data root and the Project its CLI works in
@@ -95,6 +98,9 @@ var Vars = []string{
 	"OMB_DATA_DIR",
 	// Avibe's home (its config/config.json and its control socket), ~/.avibe without it
 	"AVIBE_HOME",
+	// context-mode's data folder (its projects/*/context.db), ~/.context-mode
+	// without it
+	"CONTEXT_MODE_DATA_DIR",
 	// Kun's data folder (its runtime.json and model-connections.v2.json),
 	// ~/.kun/data without it
 	"KUN_DATA_DIR",

@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"io/fs"
 	"mime"
@@ -45,6 +44,7 @@ import (
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/redact"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/signinpage"
 	"github.com/yetone/magpie/internal/steady"
 )
 
@@ -895,6 +895,7 @@ type meta struct {
 	RegisterURL  string
 	Scope        string
 	AuthMethods  []string // token_endpoint_auth_methods_supported
+	Offline      bool     // the authorization server lists offline_access
 }
 
 func origin(u *url.URL) string { return u.Scheme + "://" + u.Host }
@@ -1109,6 +1110,7 @@ func discover(ctx context.Context, serverURL string) (meta, error) {
 		}
 		m.Issuer, m.AuthorizeURL, m.TokenURL, m.RegisterURL, m.AuthMethods = as.Issuer, as.Authorize, as.Token, as.Register, as.AuthMethods
 		m.Scope = withOffline(m.Scope, as.ScopesSupport)
+		m.Offline = contains(as.ScopesSupport, "offline_access")
 	case !found:
 		// the older spec: the server's origin is its authorization server,
 		// at these paths when it has no metadata
@@ -1141,7 +1143,8 @@ func turnedAway(resp *http.Response) bool {
 // asks for it (Vercel's: the server names only "openid", and without
 // offline_access its access token runs out in an hour with nothing to renew
 // it by, #615); the MCP spec lets a client add it. A sign-in that names no
-// scope is left as the server's default.
+// scope is left as the server's default here; start asks for it then only
+// for the user's own app.
 func withOffline(scope string, supported []string) string {
 	if scope == "" || !contains(supported, "offline_access") || contains(strings.Fields(scope), "offline_access") {
 		return scope
@@ -1385,6 +1388,15 @@ func start(ctx context.Context, name, serverURL string, app *App, add *string) (
 	var id, secret, method string
 	if app != nil {
 		id, secret, method = app.ClientID, app.ClientSecret, appMethod(m, app.ClientSecret)
+		// The user's own app has no registration to have asked for
+		// refresh_token, so a server naming no scope gives it an access
+		// token with nothing to renew it by (Ampcode's WorkOS: five
+		// minutes, #9133). It asks for offline_access when the
+		// authorization server lists it. magpie's own registration keeps
+		// the server's default, which its grant_types already get renewed.
+		if m.Scope == "" && m.Offline {
+			m.Scope = "offline_access"
+		}
 	} else if id, secret, method, err = register(ctx, m, redirect); err != nil {
 		ln.Close()
 		return State{}, err
@@ -1429,13 +1441,13 @@ func start(ctx context.Context, name, serverURL string, app *App, add *string) (
 	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
 		v := r.URL.Query()
 		if v.Get("state") != state {
-			page(w, http.StatusBadRequest, "This sign-in link is out of date. Start the sign-in again from Magpie.")
+			signinpage.Write(w, http.StatusBadRequest, false, "This link is out of date", "Start the sign-in again from magpie.")
 			return
 		}
 		f.mu.Lock()
 		if f.claimed || f.finished {
 			f.mu.Unlock()
-			page(w, http.StatusOK, "Magpie has this sign-in already. You can close this tab.")
+			signinpage.Write(w, http.StatusOK, true, "You're signed in", "magpie has this sign-in already. You can close this tab.")
 			return
 		}
 		f.claimed = true
@@ -1446,7 +1458,7 @@ func start(ctx context.Context, name, serverURL string, app *App, add *string) (
 				msg += ": " + d
 			}
 			f.finish(State{State: "failed", Error: "the sign-in was refused (" + msg + ")"})
-			page(w, http.StatusOK, "The sign-in was refused: "+msg)
+			signinpage.Write(w, http.StatusOK, false, "The sign-in was refused", msg)
 			return
 		}
 		cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1458,7 +1470,7 @@ func start(ctx context.Context, name, serverURL string, app *App, add *string) (
 		t, err := tokenRequest(cctx, rec, form)
 		if err != nil {
 			f.finish(State{State: "failed", Error: err.Error()})
-			page(w, http.StatusOK, "Magpie couldn't finish the sign-in: "+err.Error())
+			signinpage.Write(w, http.StatusOK, false, "magpie couldn't finish the sign-in", err.Error())
 			return
 		}
 		r2 := rec
@@ -1467,10 +1479,10 @@ func start(ctx context.Context, name, serverURL string, app *App, add *string) (
 			r2.Scope = t.Scope
 		}
 		if err := f.keep(name, r2, add); err != nil {
-			page(w, http.StatusOK, "Magpie couldn't keep the sign-in: "+err.Error())
+			signinpage.Write(w, http.StatusOK, false, "magpie couldn't keep the sign-in", err.Error())
 			return
 		}
-		page(w, http.StatusOK, "Magpie is signed in to "+name+". Every agent given it in the Library uses this sign-in. You can close this tab.")
+		signinpage.Write(w, http.StatusOK, true, "Signed in to "+name, "Every agent given it in the Library uses this sign-in. You can close this tab.")
 	})
 	f.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go f.srv.Serve(ln)
@@ -1687,9 +1699,3 @@ func (p *pastedReply) Header() http.Header {
 }
 func (p *pastedReply) Write(b []byte) (int, error) { return len(b), nil }
 func (p *pastedReply) WriteHeader(int)             {}
-
-func page(w http.ResponseWriter, status int, msg string) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(status)
-	fmt.Fprintf(w, `<!doctype html><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>Magpie</title><body style="font:15px -apple-system,system-ui,sans-serif;max-width:32em;margin:4em auto;padding:0 1em">%s</body>`, html.EscapeString(msg))
-}

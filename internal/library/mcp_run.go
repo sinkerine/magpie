@@ -127,6 +127,14 @@ var runOn = true
 
 func init() {
 	gateway.RunMCP = ServeRun
+	// agents in WSL moved to another of Windows' addresses: the hub's
+	// entry each was given names the old one
+	agent.WSLMoved = func() {
+		if !runOn {
+			return
+		}
+		resync("agents in WSL moved")
+	}
 	// a Codex connected or disconnected is given its servers the other
 	// way: through the gateway on magpie, by their commands off it
 	agent.Rewired = func(id string) {
@@ -141,11 +149,7 @@ func init() {
 			was, seen := runs.wired[id]
 			runs.Unlock()
 			if !seen || was != runsFor(t, gatewayOf(t)) {
-				go func() {
-					if _, err := Sync(); err != nil {
-						log.Printf("library: syncing %s's MCP servers: %v", id, err)
-					}
-				}()
+				resync(id + " connected or disconnected")
 			}
 			return
 		}

@@ -62,8 +62,9 @@ type Account struct {
 	// logins_on.go): the access token to run the agent's binary with.
 	token func(ctx context.Context) (string, error)
 
-	// standIn is a saved Claude account served in the place of Claude
-	// Code's own while Claude Code is signed out (claude_dirs.go).
+	// standIn is a saved account served in the place of the agent's own
+	// while the agent is signed out: Claude's (claude_dirs.go), or a
+	// Codex one kept access token only (codex_access_only.go).
 	standIn bool
 
 	// off is an account the user turned off, made only for a test sent
@@ -84,10 +85,14 @@ type Account struct {
 	// renew is set on a ChatGPT account: its sign-in refreshed in place of
 	// stale, the access token the backend just called expired while it
 	// had time left (codexTokenRenewing, renewSavedLogin).
-	renew  func(ctx context.Context, stale string) (tok, accountID string, err error)
-	body   func(body []byte) []byte // request tweaks the backend insists on
-	models func() []catalog.Model
-	fetch  func(ctx context.Context) ([]catalog.Model, error)
+	renew func(ctx context.Context, stale string) (tok, accountID string, err error)
+	body  func(body []byte) []byte // request tweaks the backend insists on
+	// uncapped: body drops the reply limit the client named, as the
+	// ChatGPT backend refuses max_output_tokens (codexBody, siwcBody), so
+	// a reply asked for one token runs whole (DropsOutputCap)
+	uncapped bool
+	models   func() []catalog.Model
+	fetch    func(ctx context.Context) ([]catalog.Model, error)
 	// magpieList is set on an account whose fetch asks no vendor and
 	// keeps a copy of models, magpie's own list (Claude's, from the
 	// models.dev catalog; Factory's, compiled in): the list served is
@@ -557,6 +562,46 @@ func claudeShownPlan(acct map[string]any) string {
 	return s
 }
 
+// claudeProfileFetched says Claude Code stamped the profile acct as read
+// from /api/oauth/profile (profileFetchedAt), so it is newer than the
+// credentials it signed in with.
+func claudeProfileFetched(acct map[string]any) bool {
+	switch at := acct["profileFetchedAt"].(type) {
+	case json.Number:
+		n, err := at.Float64()
+		return err == nil && n > 0
+	case float64:
+		return at > 0
+	default:
+		return false
+	}
+}
+
+// claudeMaxTier is the Max tier (max_5x or max_20x) a stamped profile
+// acct names its organization at, "" for any other. Claude Code keeps an
+// upgrade's tier there while the credentials still name the Pro plan it
+// signed in on, and Max 5x has no planDisplayName (#8150).
+func claudeMaxTier(acct map[string]any) string {
+	if !claudeProfileFetched(acct) {
+		return ""
+	}
+	tier, _ := acct["organizationRateLimitTier"].(string)
+	tier = strings.ToLower(strings.TrimSpace(tier))
+	if strings.Contains(tier, "max_5x") || strings.Contains(tier, "max_20x") {
+		return tier
+	}
+	return ""
+}
+
+// claudeProfileTier is claudeMaxTier for the profile acct of the account
+// magpie names user, "" when the profile is another account's.
+func claudeProfileTier(acct map[string]any, user string) string {
+	if t := claudeMaxTier(acct); t != "" && claudeProfileIs(acct, user) {
+		return t
+	}
+	return ""
+}
+
 // claudeUltraSince says a Pro or Max account (plan, as its credentials
 // name it) is Ultra now by the profile Claude Code read for it, acct.
 // Claude Code reads /api/oauth/profile again at most a day apart and
@@ -575,14 +620,7 @@ func claudeUltraSince(plan string, acct map[string]any) bool {
 	if plan != "pro" && plan != "max" || !strings.EqualFold(strings.TrimSpace(claudeShownPlan(acct)), "ultra") {
 		return false
 	}
-	switch at := acct["profileFetchedAt"].(type) {
-	case json.Number:
-		n, err := at.Float64()
-		return err == nil && n > 0
-	case float64:
-		return at > 0
-	}
-	return false
+	return claudeProfileFetched(acct)
 }
 
 // claudeProfileHolds says the profile acct is that of the account whose
@@ -622,7 +660,13 @@ func claudeLivePlan(c claudeCredentials, statusPlan string, acct map[string]any)
 	if statusPlan != "" {
 		sub = statusPlan
 	}
-	plan := claudePlanShown(sub, c.OAuth.RateLimitTier, claudeShownPlan(acct))
+	tier := c.OAuth.RateLimitTier
+	// the cheap check first: the profile's owner is looked up in the
+	// saved accounts only for a Max tier it may raise the plan to
+	if t := claudeMaxTier(acct); t != "" && claudeProfileHolds(c, acct) {
+		tier = t
+	}
+	plan := claudePlanShown(sub, tier, claudeShownPlan(acct))
 	// the cheap checks first: the profile's owner is looked up in the
 	// saved accounts only for an account it may rename
 	if claudeUltraSince(plan, acct) && claudeProfileHolds(c, acct) {
@@ -789,6 +833,11 @@ func readClaudeKeychainItem(account string) claudeKeychainItem {
 		loc: claudeCredentialLocation{keychain: true, account: claudeKeychainAccount()},
 	}
 }
+
+// ClaudeKeychainService is the keychain item this computer's Claude Code
+// keeps its sign-ins in, its MCP servers' (mcpOAuth) among them: the
+// Library reads those on a click (mcp_agent_signin.go).
+func ClaudeKeychainService() string { return claudeHomeService() }
 
 // claudeHomeService is the keychain item Claude Code keeps the sign-in
 // magpie reads as its own in: "Claude Code-credentials", or with
@@ -1270,7 +1319,7 @@ func codexAccount(home string) (Provider, bool) {
 	b, _, err := readCodexLogin(dir, false)
 	var a codexAuth
 	if err != nil || json.Unmarshal(b, &a) != nil || a.Tokens.AccessToken == "" || a.AuthMode == "apikey" {
-		return Provider{}, false
+		return codexStandInAccount()
 	}
 	id := jwtClaims(a.Tokens.IDToken)
 	acct := &Account{Agent: "codex", Stream: true,
@@ -1286,7 +1335,13 @@ func codexAccount(home string) (Provider, bool) {
 	acct.renew = func(ctx context.Context, stale string) (string, string, error) {
 		return codexTokenRenewing(ctx, dir, stale)
 	}
-	acct.body = codexBody
+	return codexProvider(acct), true
+}
+
+// codexProvider is the Codex provider of acct: Codex's own sign-in, or
+// the saved account in its place (codexStandInAccount).
+func codexProvider(acct *Account) Provider {
+	acct.body, acct.uncapped = codexBody, true
 	acct.models = catalog.Codex
 	acct.listedOnly = true
 	acct.fetch = func(ctx context.Context) ([]catalog.Model, error) {
@@ -1299,7 +1354,7 @@ func codexAccount(home string) (Provider, bool) {
 		ms = codexPoolModels(ms)
 		return ms, catalog.SaveLive("codex", CodexBase, ms)
 	}
-	return Provider{ID: "codex", Name: "ChatGPT", Icon: "codex-color", Responses: CodexBase, Website: "https://chatgpt.com/codex", Account: acct}, true
+	return Provider{ID: "codex", Name: "ChatGPT", Icon: "codex-color", Responses: CodexBase, Website: "https://chatgpt.com/codex", Account: acct}
 }
 
 // codexToken returns a usable access token for the Codex home dir,

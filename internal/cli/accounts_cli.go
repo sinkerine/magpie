@@ -19,6 +19,7 @@ import (
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/termsafe"
 )
 
 // accountsCmd: `magpie accounts [agent] [--json]`, `magpie accounts add <agent>`,
@@ -64,6 +65,9 @@ func accountsCmd(args []string) error {
 		if len(args) != 5 {
 			return fmt.Errorf("%s", usage)
 		}
+		if err := notFlag(args[4], "a project id"); err != nil {
+			return err
+		}
 		id, err := agentID(args[2])
 		if err != nil {
 			return err
@@ -83,6 +87,13 @@ func accountsCmd(args []string) error {
 		// never written to the vendor's or plugin's sign-in
 		if len(args) < 4 {
 			return fmt.Errorf("%s", usage)
+		}
+		if !(len(args) == 5 && args[4] == "--clear") {
+			for _, w := range args[4:] {
+				if err := notFlag(w, "a name"); err != nil {
+					return err
+				}
+			}
 		}
 		id, err := agentID(args[2])
 		if err != nil {
@@ -220,15 +231,16 @@ func accountsCmd(args []string) error {
 		} else if args[3], err = accountNamed(id, args[3]); err != nil {
 			return err
 		}
+		who := shownAccount(id, args[3]) // by the name the user gave it
 		if over {
-			fmt.Println(muted.Render("every other account is past its line; " + args[3] + " has the most room left"))
+			fmt.Println(muted.Render("every other account is past its line; " + who + " has the most room left"))
 		}
 		if args[1] == "forget" {
 			moved, err := agent.Reseat(func() error { return provider.ForgetLogin(id, args[3]) })
 			if err != nil {
 				return err
 			}
-			fmt.Println(green.Render("✓"), "forgot", args[3])
+			fmt.Println(green.Render("✓"), "forgot", who)
 			printMoved(moved)
 			return nil
 		}
@@ -237,11 +249,11 @@ func accountsCmd(args []string) error {
 		}
 		provider.NoteReordered(id)
 		if p, err := provider.Find(id); err == nil && id == provider.PluginID(provider.AgyCLIID) && p.SwitchOnly {
-			fmt.Println(green.Render("✓"), "agy is now signed in as", args[3], muted.Render("· the Antigravity app takes it when it starts again"))
+			fmt.Println(green.Render("✓"), "agy is now signed in as", who, muted.Render("· the Antigravity app takes it when it starts again"))
 			return nil
 		}
 		if _, plug := provider.PluginOf(id); plug || id == "gemini" || id == "antigravity" || id == "copilot" {
-			fmt.Println(green.Render("✓"), "magpie now uses", args[3], "for", id)
+			fmt.Println(green.Render("✓"), "magpie now uses", who, "for", id)
 			if id == provider.PluginID(provider.AgyCLIID) {
 				// magpie's order only: agy and the app keep their sign-in (#1762)
 				fmt.Println(" ", muted.Render("agy and the Antigravity app stay signed in as they are; to switch them too: magpie accounts switch-only agy-cli on"))
@@ -255,17 +267,17 @@ func accountsCmd(args []string) error {
 		if id == "codex" && provider.CodexNoAccount != nil && provider.CodexNoAccount() {
 			// Codex's provider takes no ChatGPT account: nothing running
 			// goes by it, and nothing needs a restart
-			fmt.Println(green.Render("✓"), id, "is now signed in as", args[3], muted.Render("· Codex's provider takes no ChatGPT account, so nothing needs restarting"))
+			fmt.Println(green.Render("✓"), id, "is now signed in as", who, muted.Render("· Codex's provider takes no ChatGPT account, so nothing needs restarting"))
 			return nil
 		}
-		fmt.Println(green.Render("✓"), id, "is now signed in as", args[3], muted.Render("· sessions already running keep their account until restarted"))
+		fmt.Println(green.Render("✓"), id, "is now signed in as", who, muted.Render("· sessions already running keep their account until restarted"))
 		if id == "codex" {
 			if was := provider.CodexDaemonStale(); was != "" {
-				fmt.Println(" ", "Codex's background service is still signed in as", was+"; restart it to use", args[3]+":", provider.CodexDaemonRestart)
+				fmt.Println(" ", "Codex's background service is still signed in as", shownAccount(id, was)+"; restart it to use", who+":", provider.CodexDaemonRestart)
 				fmt.Println(" ", muted.Render("running Codex sessions will be interrupted"))
 			}
 			if was := provider.CodexAppStale(); was != "" {
-				fmt.Println(" ", "The Codex app is still signed in as", was+", and shows its limits; quit it and open it again to use", args[3])
+				fmt.Println(" ", "The Codex app is still signed in as", shownAccount(id, was)+", and shows its limits; quit it and open it again to use", who)
 			}
 		}
 		return nil
@@ -338,10 +350,12 @@ func accountsCmd(args []string) error {
 		if r.Lapsed != "" {
 			line += "  " + muted.Render(r.Lapsed)
 		} else if r.Error != "" {
-			line += "  " + muted.Render(r.Error)
+			line += "  " + muted.Render(termsafe.Text(r.Error))
 		}
 		line += quotaReadingCell(r.AsOf, r.ReadAt, r.Windows)
-		fmt.Println(line)
+		// a vendor's or plugin's words (a plan, a window's name or text,
+		// a balance) can't drive the terminal; magpie's colours stay
+		fmt.Println(termsafe.Frame(line))
 	}
 	if agyLine != "" {
 		fmt.Println(agyLine)
@@ -387,11 +401,11 @@ func agySignInLine(which string, rows []accountRow) string {
 	case on == "":
 		return ""
 	case which == agy && first != "" && !strings.EqualFold(first, on):
-		return "  " + bold.Render("!") + fmt.Sprintf(" agy and the Antigravity app are signed in to %s (%s), not %s: signed in outside magpie", on, where, first)
+		return "  " + bold.Render("!") + fmt.Sprintf(" agy and the Antigravity app are signed in to %s (%s), not %s: signed in outside magpie", shownAccount(agy, on), where, shownAccount(agy, first))
 	case which == agy:
 		return ""
 	}
-	return "  " + muted.Render(fmt.Sprintf("agy and the Antigravity app are signed in to %s (%s) · switch it: magpie accounts switch agy-cli <email>", on, where))
+	return "  " + muted.Render(fmt.Sprintf("agy and the Antigravity app are signed in to %s (%s) · switch it: magpie accounts switch agy-cli <email>", shownAccount(agy, on), where))
 }
 
 // antigravitySwitched is the subscription `magpie accounts switch
@@ -465,7 +479,7 @@ func accountRows(ls []provider.Login, now time.Time) []accountRow {
 	for _, l := range ls {
 		r := accountRow{Agent: l.Agent, User: l.User, Plan: l.Plan, Active: l.Active, On: l.On, Windows: []quotaSpan{}, Lapsed: l.Lapsed}
 		r.Seat = provider.SeatNameOf(l.Agent, l.User)
-		r.Alias = cmp.Or(provider.AccountLabelOf(l.Agent, l.User), r.Seat)
+		r.Alias = provider.AccountAlias(l.Agent, l.User, r.Seat)
 		read := false
 		for user, q := range usage[l.Agent] {
 			if !strings.EqualFold(user, l.User) {
@@ -481,14 +495,14 @@ func accountRows(ls []provider.Login, now time.Time) []accountRow {
 				r.Plan = cmp.Or(q.Plan, r.Plan)
 			}
 			r.Error, r.Resets, r.AsOf, r.ReadAt, r.Balance = q.Error, q.Resets, q.AsOf, q.ReadAt, q.Balance
-			if q.Error == provider.ErrUsageNotAsked.Error() || q.Error == provider.ErrUsageNotOn {
-				// agy-cli's, read when asked: how to ask (agy_asked.go)
+			if provider.UsageNotAsked(q) || q.Error == provider.ErrUsageNotOn {
+				// agy-cli's or agy-tui's, read when asked: how to ask (agy_asked.go)
 				r.Error = provider.UsageUnread(l.Agent)
 			}
 			// a pool's own windows stand in for the models' drawing on it,
 			// as the usage page shows them
 			for _, w := range provider.PooledWindows(q.Windows) {
-				s := quotaSpan{Name: w.Name, Used: w.Used, Remaining: max(0, 100-w.Used), ResetsAt: w.ResetsAt, Display: w.Display, Text: w.Text, Pool: w.Pool, Unit: w.Unit, Balance: w.Balance}
+				s := quotaSpan{Name: w.Name, Used: w.Used, Remaining: max(0, 100-w.Used), ResetsAt: w.ResetsAt, NotReadSince: w.NotReadSince, Display: w.Display, Text: w.Text, Pool: w.Pool, Unit: w.Unit, Balance: w.Balance, BalanceText: w.BalanceText}
 				if s.ResetsAt == nil && w.ResetSecs > 0 {
 					t := now.Add(time.Duration(w.ResetSecs) * time.Second)
 					s.ResetsAt = &t
@@ -513,10 +527,15 @@ func quotaCell(w quotaSpan, now time.Time) string {
 		// no limit (#1547) read "Limit 0%"
 		return name + " unlimited"
 	}
+	if w.NotReadSince != nil {
+		// started again since the reading kept for it: unknown, not 0%
+		// (plugins#1923)
+		return name + " " + muted.Render("reset "+w.NotReadSince.Local().Format("Jan 2 15:04")+", not read since")
+	}
 	cell := fmt.Sprintf("%s %.0f%%", name, w.Used)
 	if w.Balance != nil {
 		// a wallet tells what is left, never a share (#3950)
-		cell = name + " " + provider.BalanceText(*w.Balance, w.Unit)
+		cell = name + " " + provider.WalletText(*w.Balance, w.Unit, w.BalanceText)
 	} else if w.Text {
 		// a row of text alone has no share to tell
 		cell = name + " " + w.Display
@@ -547,7 +566,9 @@ func quotaReadingCell(at, readAt *time.Time, ws []quotaSpan) string {
 		return ""
 	}
 	cell := "  " + muted.Render("as of "+at.Local().Format("Jan 2 15:04")+" (cached)")
-	if slices.ContainsFunc(ws, func(w quotaSpan) bool { return w.ResetsAt != nil && !w.ResetsAt.After(time.Now()) }) {
+	if slices.ContainsFunc(ws, func(w quotaSpan) bool {
+		return w.NotReadSince != nil || w.ResetsAt != nil && !w.ResetsAt.After(time.Now())
+	}) {
 		cell += muted.Render(" · expired window; current allowance unknown")
 	}
 	return cell
@@ -715,14 +736,15 @@ func addAccount(agentID string) error {
 	switch st.State {
 	case "done":
 		defer sayStillOff(agentID)
+		who := shownAccount(agentID, st.User) // the hint keeps the account, as typed
 		if st.Again {
-			fmt.Println(green.Render("✓"), st.User, "is already listed — its sign-in was renewed")
+			fmt.Println(green.Render("✓"), who, "is already listed — its sign-in was renewed")
 		} else if st.Using {
-			fmt.Println(green.Render("✓"), agentID, "is signed in as", st.User)
+			fmt.Println(green.Render("✓"), agentID, "is signed in as", who)
 		} else if strings.HasPrefix(agentID, "copilot") {
-			fmt.Println(green.Render("✓"), "added", st.User, muted.Render("· with the other Copilot accounts in magpie's window"))
+			fmt.Println(green.Render("✓"), "added", who, muted.Render("· with the other Copilot accounts in magpie's window"))
 		} else {
-			fmt.Println(green.Render("✓"), "added", st.User, muted.Render("· use it: magpie accounts switch "+agentID+" "+st.User))
+			fmt.Println(green.Render("✓"), "added", who, muted.Render("· use it: magpie accounts switch "+agentID+" "+st.User))
 		}
 		return nil
 	case "failed":
@@ -892,7 +914,7 @@ func importAccounts(args []string) error {
 	}
 	took := 0
 	for _, r := range res {
-		who := r.User
+		who := shownAccount(id, r.User)
 		if r.File > 0 && r.File <= len(paths) {
 			who = paths[r.File-1]
 		}
@@ -915,7 +937,7 @@ func importAccounts(args []string) error {
 			}
 			fmt.Println(muted.Render("="), who, muted.Render("· "+why))
 		default:
-			fmt.Println(bold.Render("✗"), who+":", r.Error)
+			fmt.Println(bold.Render("✗"), who+":", termsafe.Text(r.Error))
 		}
 	}
 	if took == 0 {
@@ -998,7 +1020,7 @@ func exportAccounts(args []string) error {
 	}
 	res, err := provider.ExportLogins(id, format, users)
 	for _, s := range res.Skipped {
-		fmt.Println(bold.Render("✗"), s.User+":", s.Error)
+		fmt.Println(bold.Render("✗"), shownAccount(id, s.User)+":", s.Error)
 	}
 	if err != nil {
 		return err
@@ -1010,7 +1032,11 @@ func exportAccounts(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println(faint.Render(fmt.Sprintf("  %d account(s): %s", len(res.Accounts), strings.Join(res.Accounts, ", "))))
+	shown := make([]string, len(res.Accounts))
+	for i, a := range res.Accounts {
+		shown[i] = shownAccount(id, a)
+	}
+	fmt.Println(faint.Render(fmt.Sprintf("  %d account(s): %s", len(res.Accounts), strings.Join(shown, ", "))))
 	return nil
 }
 
@@ -1053,9 +1079,9 @@ func refreshAccounts(asJSON bool) error {
 		}
 		switch {
 		case r.Renewed:
-			fmt.Println(green.Render("✓"), r.Agent, r.User, muted.Render("renewed"))
+			fmt.Println(green.Render("✓"), r.Agent, shownAccount(r.Agent, r.User), muted.Render("renewed"))
 		default:
-			fmt.Println(muted.Render("✗"), r.Agent, r.User, muted.Render(r.Err))
+			fmt.Println(muted.Render("✗"), r.Agent, shownAccount(r.Agent, r.User), muted.Render(termsafe.Text(r.Err)))
 		}
 	}
 	if !asJSON && len(rs) == 0 {
@@ -1065,7 +1091,7 @@ func refreshAccounts(asJSON bool) error {
 		for _, a := range []string{"claude", "codex"} {
 			for _, l := range provider.Logins(a) {
 				if l.Active {
-					fmt.Println(muted.Render("·"), a, l.User, muted.Render("signed in now · "+a+" renews it itself"))
+					fmt.Println(muted.Render("·"), a, shownAccount(a, l.User), muted.Render("signed in now · "+a+" renews it itself"))
 				}
 			}
 		}
@@ -1101,6 +1127,9 @@ func checkinWorkBuddy(asJSON bool) error {
 		}
 		if asJSON {
 			continue
+		}
+		if r.Name != "" {
+			r.User = r.Name + " (" + r.User + ")" // by the name the user gave it
 		}
 		switch r.By {
 		case "trae":
@@ -1144,7 +1173,7 @@ func checkinWorkBuddy(asJSON bool) error {
 		case provider.CheckinInactive:
 			fmt.Println(muted.Render("·"), r.User, muted.Render("no check-in event now"+checkinWhy(r.Msg)+later))
 		case provider.CheckinCaptcha:
-			fmt.Println(muted.Render("·"), r.User, muted.Render(strings.TrimSpace("asks for a captcha: check in in its own app "+r.Msg)))
+			fmt.Println(muted.Render("·"), r.User, muted.Render(captchaWords(r)))
 		case provider.CheckinOwnApp:
 			// Trae CN's 9074 (#808): Trae CN refused the claim (#1920);
 			// WorkBuddy's check-in answered 401 while the sign-in works
@@ -1158,7 +1187,7 @@ func checkinWorkBuddy(asJSON bool) error {
 			}
 			fmt.Println(muted.Render("·"), r.User, muted.Render(name+" only gives check-in credits to its own app; check in in the "+name+" app"))
 		default:
-			fmt.Println(muted.Render("✗"), r.User, muted.Render(r.Msg))
+			fmt.Println(muted.Render("✗"), r.User, muted.Render(termsafe.Text(r.Msg)))
 		}
 	}
 	if !asJSON && len(rs) == 0 {
@@ -1179,10 +1208,22 @@ var checkinAll = func(ctx context.Context) []provider.WorkBuddyCheckin {
 	return append(rs, provider.CheckInPlugins(ctx)...)
 }
 
+// captchaWords is a captcha the vendor asks for. A plugin's message says
+// where to answer it and stands for "in its own app" (plugins#2220:
+// raccoon names its client, its web page and the day's deadline); a
+// relay's is the site's refusal and follows the sentence.
+func captchaWords(r provider.WorkBuddyCheckin) string {
+	where := ": check in in its own app"
+	if strings.HasPrefix(r.By, "plugin:") && checkinWhy(r.Msg) != "" {
+		where = ""
+	}
+	return "asks for a captcha" + where + checkinWhy(r.Msg)
+}
+
 // checkinWhy is why a check-in had nothing to claim, in the vendor's or
 // plugin's own words, set after its label (plugins#304); empty without.
 func checkinWhy(msg string) string {
-	if msg = strings.TrimSpace(msg); msg != "" {
+	if msg = strings.TrimSpace(termsafe.Text(msg)); msg != "" {
 		return " · " + msg
 	}
 	return ""
@@ -1237,6 +1278,17 @@ func accountNamed(agent, user string) (string, error) {
 	return "", fmt.Errorf("no saved %s account %q · its accounts: %q", agent, user, names)
 }
 
+// shownAccount is the account user of id (an agent's or a provider's) as
+// a message names it: by the name the user gave it, the account itself
+// beside it, as a command takes either ("work (a@b.com)"); user alone
+// when it has none (quentin_hsu on X).
+func shownAccount(id, user string) string {
+	if n := provider.AccountLabelOf(id, user); n != "" && n != user {
+		return n + " (" + user + ")"
+	}
+	return user
+}
+
 // accessOnlyCmd is `magpie accounts access-only codex <email> [on|off]`:
 // a saved ChatGPT account kept access token only (EastonXvii on X), so
 // magpie never renews its sign-in and another computer signed in to it
@@ -1274,10 +1326,11 @@ func accessOnlyCmd(args []string) error {
 	if err := provider.SetLoginAccessOnly("codex", user, on); err != nil {
 		return err
 	}
+	who := shownAccount("codex", user)
 	if on {
-		fmt.Println(green.Render("✓"), user, "is kept access token only: magpie never renews its sign-in, and stops using it once its access token runs out")
+		fmt.Println(green.Render("✓"), who, "is kept access token only: magpie never renews its sign-in, and stops using it once its access token runs out")
 	} else {
-		fmt.Println(green.Render("✓"), "magpie renews", user+"'s sign-in again; the place it came from is signed out of it at the next renewal")
+		fmt.Println(green.Render("✓"), "magpie renews", who+"'s sign-in again; the place it came from is signed out of it at the next renewal")
 	}
 	return nil
 }

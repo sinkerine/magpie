@@ -102,18 +102,52 @@ type Memory struct {
 	// Used is when a search last returned it, Uses how many times
 	Used time.Time `json:"used,omitzero"`
 	Uses int       `json:"uses,omitempty"`
+	// Reinforced are the local days (2006-01-02) something confirmed it:
+	// a search returned it, the same text was saved again, another
+	// conversation said it, the tidy kept it (reinforce.go). Prior is the
+	// count it started from when days were first kept, as of PriorAt
+	Reinforced []string  `json:"reinforced,omitempty"`
+	Prior      int       `json:"prior,omitempty"`
+	PriorAt    time.Time `json:"priorAt,omitzero"`
 	// Skill is the Library skill this procedure was made (MadeSkill)
 	Skill string `json:"skill,omitempty"`
 }
 
 // Source is where a memory was said or found.
 type Source struct {
-	Agent   string    `json:"agent,omitempty"`
-	Session string    `json:"session,omitempty"`
-	Dir     string    `json:"dir,omitempty"`  // the folder the agent worked in
-	File    string    `json:"file,omitempty"` // an imported memory's file
-	Quote   string    `json:"quote,omitempty"`
-	At      time.Time `json:"at"`
+	Agent   string `json:"agent,omitempty"`
+	Session string `json:"session,omitempty"`
+	Dir     string `json:"dir,omitempty"` // the folder the agent worked in
+	// Project is the key of the project Dir is in (ProjectOf), as the
+	// session was read: what tells two conversations in one repository
+	// from two in two (confirmed)
+	Project string `json:"project,omitempty"`
+	File    string `json:"file,omitempty"` // an imported memory's file
+	Quote   string `json:"quote,omitempty"`
+	// By is what wrote the words it rests on when a program did, not the
+	// user: the agent's own word for what drove the session (a headless
+	// run, a scheduled or another session's turn, sessions.Part.By). ""
+	// is the user, or not known (#9006)
+	By string    `json:"by,omitempty"`
+	At time.Time `json:"at"`
+}
+
+// Automated is the tag of a memory found in what a program wrote, not the
+// user (Source.By), so the Memory tab's search finds every one (#9006).
+const Automated = "automated"
+
+// Driven says every source of m that says who wrote it was a program:
+// one the user said too, or with no source, isn't.
+func Driven(m *Memory) bool {
+	if len(m.Sources) == 0 {
+		return false
+	}
+	for _, s := range m.Sources {
+		if s.By == "" {
+			return false
+		}
+	}
+	return true
 }
 
 // Project is a project memories are kept for: a git repository by its
@@ -133,9 +167,13 @@ type file struct {
 	// published (Publish): what the agents' instructions are given, which
 	// changes only when the user changes memory or once a day, so an
 	// agent's save doesn't rewrite every agent's instructions mid-session
-	Digest      map[string]string `json:"digest,omitempty"`
-	DigestNoWhy bool              `json:"digestNoWhy,omitempty"`
-	Published   time.Time         `json:"published,omitzero"`
+	Digest map[string]string `json:"digest,omitempty"`
+	// DigestFor is, for an agent with memories of its own, every part of
+	// its digest as published: its own memories take room the others
+	// had (fit), so its parts differ from Digest's
+	DigestFor   map[string]map[string]string `json:"digestFor,omitempty"`
+	DigestNoWhy bool                         `json:"digestNoWhy,omitempty"`
+	Published   time.Time                    `json:"published,omitzero"`
 	// Dismissed are the texts (norm) of memories distilled from
 	// conversations that the user deleted or archived, the last
 	// maxDismissed: never proposed again
@@ -160,6 +198,8 @@ type file struct {
 	// counts are what this change does, counted once it is written
 	// (stats.go)
 	counts *Day
+	// wordIdx caches tokenized postings and norm(Text) for a cached snapshot.
+	wordIdx *wordIndex
 }
 
 // maxDismissed is how many dismissed texts are kept.
@@ -327,7 +367,8 @@ func norm(s string) string {
 // user threw the same text away before (dismissed), or set it aside in
 // that scope: m is nil then, or the one set aside, and added false. One
 // that is waiting To review, distilled, gets the source once a session
-// (Confirms), and is in use once Confirms sessions proposed it (#8712).
+// (Confirms), and is in use once it is confirmed: Confirms sessions of the
+// user's proposed it, from Confirms projects when it is global (#8712).
 func Save(in Input, origin string, src *Source, proj *Project) (m *Memory, added bool, err error) {
 	t := now()
 	m = &Memory{Kind: Fact, Scope: Global, Origin: origin, Status: Active, Created: t, Updated: t}
@@ -380,13 +421,22 @@ func Save(in Input, origin string, src *Source, proj *Project) (m *Memory, added
 			if o.Status == Candidate && m.Status == Active {
 				o.Status = Active
 			}
+			again := false
 			if origin == FromInferred && o.Origin == FromInferred {
 				// a session read again proposes what it did before: one
 				// source a session, so it confirms nothing by itself
+				n := len(m.Sources)
 				m.Sources = slices.DeleteFunc(m.Sources, func(s Source) bool { return fromSession(o.Sources, s) })
+				again = n > 0 && len(m.Sources) == 0
+			}
+			if !again {
+				// said again: the same text saved, or another
+				// conversation confirming it
+				reinforce(o, t)
 			}
 			o.Sources = keepSources(append(o.Sources, m.Sources...))
-			if origin == FromInferred && o.Origin == FromInferred && o.Status == Candidate && sessionsOf(o.Sources) >= Confirms {
+			tagDriven(o)
+			if origin == FromInferred && o.Origin == FromInferred && o.Status == Candidate && confirmed(o.Scope, o.Sources) {
 				o.Status = Active
 			}
 			o.Updated = t
@@ -398,6 +448,7 @@ func Save(in Input, origin string, src *Source, proj *Project) (m *Memory, added
 			return nil
 		}
 		m.ID = newID()
+		tagDriven(m)
 		f.Memories = append(f.Memories, m)
 		f.tally().created(origin)
 		added = true
@@ -414,8 +465,32 @@ func Save(in Input, origin string, src *Source, proj *Project) (m *Memory, added
 
 // Confirms is how many conversations must propose a distilled memory for
 // it to be in use without the user keeping it: a second one saying the
-// same is what tells a fact from one remark (#8712).
+// same is what tells a fact from one remark (#8712). A global one needs
+// them in as many projects (confirmed).
 const Confirms = 2
+
+// confirmed says ss put a distilled memory of scope in use without the
+// user keeping it: Confirms sessions whose words the user wrote said it.
+// A program's words (Source.By) confirm nothing: a scheduled or headless
+// run's prompt says the same every time. A global memory is given to
+// every agent in every project, so its sessions come from Confirms
+// projects too: text planted in one repository (a README, an issue)
+// that the assistant says back in two of its conversations, with any
+// words of the user's as the quote, stays To review. A source from
+// before projects were recorded counts toward neither.
+func confirmed(scope string, ss []Source) bool {
+	sessions, projects := map[string]bool{}, map[string]bool{}
+	for _, s := range ss {
+		if s.Session == "" || s.By != "" {
+			continue
+		}
+		sessions[s.Agent+"/"+s.Session] = true
+		if s.Project != "" {
+			projects[s.Project] = true
+		}
+	}
+	return len(sessions) >= Confirms && (scope != Global || len(projects) >= Confirms)
+}
 
 // fromSession says s is from a session one of ss is from.
 func fromSession(ss []Source, s Source) bool {
@@ -423,17 +498,6 @@ func fromSession(ss []Source, s Source) bool {
 		return false
 	}
 	return slices.ContainsFunc(ss, func(o Source) bool { return o.Agent == s.Agent && o.Session == s.Session })
-}
-
-// sessionsOf counts the sessions ss come from.
-func sessionsOf(ss []Source) int {
-	seen := map[string]bool{}
-	for _, s := range ss {
-		if s.Session != "" {
-			seen[s.Agent+"/"+s.Session] = true
-		}
-	}
-	return len(seen)
 }
 
 // errSkip ends a change without writing it.
@@ -589,17 +653,36 @@ func Remove(ids ...string) error {
 // touch notes that a search returned the memories with ids, at most once
 // a minute each so a busy agent doesn't rewrite the file on every search.
 func touch(ids []string) {
+	touchAt(ids, now())
+}
+
+func touchAt(ids []string, t time.Time) {
 	if len(ids) == 0 {
 		return
 	}
-	t := now()
-	f, err := view()
+	var idSet map[string]struct{}
+	if len(ids) > 4 {
+		idSet = make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			idSet[id] = struct{}{}
+		}
+	}
+	hasID := func(id string) bool {
+		if idSet != nil {
+			_, ok := idSet[id]
+			return ok
+		}
+		return slices.Contains(ids, id)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	snap, err := readShared()
 	if err != nil {
 		return
 	}
 	stale := false
-	for _, m := range f.Memories {
-		if slices.Contains(ids, m.ID) && t.Sub(m.Used) > time.Minute {
+	for _, m := range snap.Memories {
+		if hasID(m.ID) && t.Sub(m.Used) > time.Minute {
 			stale = true
 			break
 		}
@@ -607,13 +690,62 @@ func touch(ids []string) {
 	if !stale {
 		return
 	}
-	change(func(f *file) error {
+	f := cloneFileDeep(snap)
+	for _, m := range f.Memories {
+		if hasID(m.ID) && t.Sub(m.Used) > time.Minute {
+			reinforce(m, t)
+			m.Used = t
+			m.Uses++
+		}
+	}
+	// touch only updates Used/Uses/Reinforced, leaving Text/Why/Tags/Kind and
+	// slice order intact, so the cached inverted index remains valid.
+	f.wordIdx = snap.wordIdx
+	_ = writeMetaOnly(f)
+}
+
+// tagDriven tags m Automated when a program wrote every source of it
+// (Driven), and says whether it did now.
+func tagDriven(m *Memory) bool {
+	if !Driven(m) || slices.Contains(m.Tags, Automated) {
+		return false
+	}
+	m.Tags = append(m.Tags, Automated)
+	return true
+}
+
+// MarkDriven gives the sources of memories found before a program's words
+// were told from the user's (#9006) what by says wrote them, in one write,
+// and tags Automated each memory every source of which a program wrote
+// (Driven), so the Memory tab's search lists them for the user to look
+// over. by is a lookup, not a read: it is called under memory's lock. It
+// changes nothing else: no scope, status or text, and not when the memory
+// was last changed, so what the user kept stays where they kept it. n is
+// how many were tagged.
+func MarkDriven(by func(Source) string) (n int, err error) {
+	err = change(func(f *file) error {
+		changed := false
 		for _, m := range f.Memories {
-			if slices.Contains(ids, m.ID) && t.Sub(m.Used) > time.Minute {
-				m.Used = t
-				m.Uses++
+			if m.Origin != FromInferred {
+				continue
 			}
+			for i := range m.Sources {
+				if m.Sources[i].By == "" {
+					m.Sources[i].By = by(m.Sources[i])
+					changed = changed || m.Sources[i].By != ""
+				}
+			}
+			if tagDriven(m) {
+				n++
+			}
+		}
+		if !changed && n == 0 {
+			return errSkip
 		}
 		return nil
 	})
+	if errors.Is(err, errSkip) {
+		err = nil
+	}
+	return n, err
 }

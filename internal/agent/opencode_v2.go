@@ -18,9 +18,18 @@ import (
 // model under agents.title.model. For OpenCode 1, or a version not known,
 // it writes OpenCode 1's, which every OpenCode reads.
 
-// openCodeVersion is the version of the opencode on PATH, "" when not
-// known; a var so tests can fake it.
-var openCodeVersion = func() string { return (&Agent{ID: "opencode", Bin: "opencode"}).InstalledVersion() }
+// openCodeVersion is openCodeVersionHere; a var so tests can fake it.
+var openCodeVersion = openCodeVersionHere
+
+// openCodeVersionHere is the version of the opencode on PATH, else of the
+// one an OpenCode desktop app runs (OpenCodeDesktopCLIVersion), "" when
+// not known.
+func openCodeVersionHere() string {
+	if v := (&Agent{ID: "opencode", Bin: "opencode"}).InstalledVersion(); v != "" {
+		return v
+	}
+	return OpenCodeDesktopCLIVersion()
+}
 
 // openCodeTwo is whether the OpenCode at a place is 2.x: the one on this
 // machine's PATH, or the distro's, as its probe found it.
@@ -41,6 +50,11 @@ type ocFile struct {
 	two      bool
 	discover bool // the OpenCode loads magpie's plugin (opencode_discover.go)
 	block    func() any
+	// OpenChamber's OpenCode reads it too (openCodeListOf), and chamber
+	// is magpie's block with OpenChamber's models where they aren't
+	// block's, else nil
+	shared  bool
+	chamber func() any
 }
 
 // sync brings magpie's provider in the file up to date, and writes it

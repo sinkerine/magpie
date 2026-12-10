@@ -45,7 +45,7 @@ window.autoResetOwnPaint = function (s) {
     const r = el("div", "row pref ar-own");
     r.dataset.user = user;
     const who = el("div", "who");
-    const name = el("div", "name", user);
+    const shown = shownOf(provOfAgent("codex"), user), name = shownEl("div", "name", shown);
     name.title = user;
     who.append(name);
     const q = held && Object.entries(held).find(([u]) => u.toLowerCase() === user.toLowerCase())?.[1];
@@ -72,7 +72,7 @@ window.autoResetOwnPaint = function (s) {
           prefs = await writingPrefs(api("settings/codex-auto-reset", { user, on: v === "on", when: c.id }));
           if (state) state.settings = prefs;
           const now = (prefs.codexAutoReset || []).includes(user.toLowerCase()) ? autoResetWhenOf(prefs.codexAutoResetOnly?.[user.toLowerCase()]) : { week: false, expiring: false };
-          status(autoResetStatusWords(user, now, prefs), "ok");
+          status(autoResetStatusWords(shown.text, now, prefs), "ok");
           renderSettings();
           if (quotas) renderQuotas(); // the account's card says the same
         } catch (e) {
@@ -80,7 +80,7 @@ window.autoResetOwnPaint = function (s) {
           renderSettings();
         }
       });
-      pick.setAttribute("aria-label", t("Auto-use resets") + " · " + autoResetSay(c, s) + " · " + user);
+      pick.setAttribute("aria-label", t("Auto-use resets") + " · " + autoResetSay(c, s) + " · " + shown.text);
       line.append(say, pick);
       cases.append(line);
     }
@@ -293,7 +293,7 @@ function warmAtOwnPaint(s) {
     const r = el("div", "row pref warm-own");
     r.dataset.user = user;
     const who = el("div", "who");
-    const name = el("div", "name", user);
+    const shown = shownOf(provOfAgent("codex"), user), name = shownEl("div", "name", shown);
     name.title = user;
     const sub = el("div", "sub", mode === "own" ? t("Its own time each day")
       : mode === "off" ? t("Not started at a time of day")
@@ -304,12 +304,12 @@ function warmAtOwnPaint(s) {
     if (mode === "own") {
       const i = input(at, "06:00", "time");
       i.className = "at";
-      i.setAttribute("aria-label", t("{who}'s time of day", { who: user }));
+      i.setAttribute("aria-label", t("{who}'s time of day", { who: shown.text }));
       blurOnEnter(i);
       i.onchange = () => { if (i.value && i.value !== at) save(user, i.value); };
       box.append(i);
     }
-    box.append(segs([["same", t("Same")], ["own", t("Own")], ["off", t("Off")]], mode, (v) =>
+    box.append(segs([["off", t("Off")], ["same", t("Same")], ["own", t("Own")]], mode, (v) =>
       save(user, v === "same" ? "" : v === "off" ? "off" : s.codexWarmAt || "06:00")));
     r.append(who, box);
     $("#warmNowRow").before(r); // Warm up now stays last

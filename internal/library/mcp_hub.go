@@ -24,7 +24,8 @@ package library
 // and the call carries them to it, in _meta (imageMeta). An agent in WSL
 // is given it directly still, run in the distro, whose paths it takes.
 // magpie's memory server (isMemory) is sent the same, for the project and
-// the agent a memory is kept for. A
+// the agent a memory is kept for, and so is Magpie Artifacts' publish, for
+// the agent and folder a version is kept with (wantsCaller). A
 // server the user keeps direct (Server.Hub, #4382) is each agent's own
 // too: a command that reads its project from the folder it starts in, or
 // keeps a session's state. What a server lists is kept until it says its
@@ -40,6 +41,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -81,11 +83,10 @@ func SetMCPHub(on bool) (*Result, error) {
 const HubDirect = "direct"
 
 // inHub is whether the hub gives s to agent id: every server but one the
-// user keeps direct (Server.Hub), and magpie's own image server to an
-// agent in WSL, which is given it run in its distro (mcpFile.side) for the
-// paths it saves to be the agent's.
+// user keeps direct (Server.Hub), and Image, Artifacts and Vision for an agent
+// in WSL, which run through interop with its distro's paths (mcpFile.side).
 func inHub(s *Server, id string) bool {
-	return s.Hub != HubDirect && (!isSelf(s) || !strings.Contains(id, "@wsl:"))
+	return s.Hub != HubDirect && (!usesWSLPaths(s) || !strings.Contains(id, "@wsl:"))
 }
 
 // ServerHub shares a server through the hub, or keeps it each agent's own
@@ -114,6 +115,14 @@ func (l *Library) hubServerFor(t *Target) *Server {
 	s := &Server{Name: HubEntry, Transport: "http", URL: base + gateway.HubMCPPath + url.PathEscape(id)}
 	if k := agent.KeyAt(base); k != gateway.Token {
 		s.Headers = map[string]string{"Authorization": "Bearer " + k}
+	} else if t.MCP != nil && t.MCP.Format == fmtPIDesktop && loopbackBase(base) {
+		// PI-Desktop's MCP client is Electron's net.fetch, which sends
+		// Chromium's Mozilla/ agent and Sec-Fetch-Site: none: the hub
+		// key tells it apart from a web page (gateway.HubKey). It counts
+		// only from this computer, so it goes only to a loopback address
+		if hk := gateway.HubKey(); hk != "" {
+			s.Headers = map[string]string{gateway.HubKeyHeader: hk}
+		}
 	}
 	ss := l.hubServers(id)
 	s.CallTimeout = hubEntryCall(ss)
@@ -144,6 +153,20 @@ func (l *Library) hubServerFor(t *Target) *Server {
 		}
 	}
 	return s
+}
+
+// loopbackBase: base is an http(s) address on this computer's loopback.
+func loopbackBase(base string) bool {
+	u, err := url.Parse(base)
+	if err != nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	h := u.Hostname()
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }
 
 // hubCallMargin is how much longer than the longest call timeout among
@@ -356,9 +379,15 @@ func (theHub) Servers(agentID string) []gateway.HubServer {
 	// from this Library's own servers (twinTools): its instructions name
 	// only what it adds
 	own := ownPrefixes(ss, nil, direct)
+	dead := map[string]bool{}
+	if slices.ContainsFunc(ss, func(s *Server) bool { return s.Bridge != "" }) {
+		for i, s := range ss {
+			out[i].Tools = slices.DeleteFunc(out[i].Tools, func(t gateway.HubToolNote) bool { return deadOwn(s, t.Name, dead) })
+		}
+	}
 	for i := range out {
 		if out[i].Bridge && len(own) > 0 {
-			out[i].Tools = slices.DeleteFunc(out[i].Tools, func(t gateway.HubToolNote) bool { return twinTool(t.Name, own) })
+			out[i].Tools = slices.DeleteFunc(out[i].Tools, func(t gateway.HubToolNote) bool { return twinTool(t.Name, own) && !dead[t.Name] })
 		}
 	}
 	return out
@@ -400,16 +429,44 @@ func isMemory(s *Server) bool {
 	return !s.Remote() && len(s.Args) >= 2 && s.Args[0] == "mcp" && s.Args[1] == "memory"
 }
 
-// wantsCaller is whether a call of s is made with the calling agent's
-// roots and name (imageMeta): magpie's image and memory servers.
-func wantsCaller(s *Server) bool { return isSelf(s) || isMemory(s) }
+// ownRoute is the gateway's own route that serves what s, one of magpie's
+// own servers that passes each call on to it, does (HubServer's Own): ""
+// for any other server. It is known by its arguments, as isSelf knows it.
+func ownRoute(s *Server) string {
+	if s.Plugin != "" || s.Remote() || len(s.Args) < 2 || s.Args[0] != "mcp" {
+		return ""
+	}
+	switch s.Args[1] {
+	case "image":
+		return gateway.ImageMCPPath
+	case "vision":
+		return gateway.VisionMCPPath
+	case "search":
+		return gateway.SearchMCPPath
+	}
+	return ""
+}
+
+// wantsCaller is whether a call of tool on s is made with the calling
+// agent's roots and name (imageMeta): magpie's image and memory servers,
+// and Magpie Artifacts' publish, which keeps who published a version and
+// the folder it worked in, so a comment on the page goes back to that
+// agent's session. The router runs `magpie mcp artifacts` once, in
+// magpie's own folder, so its bridge names neither (czr on Discord: a
+// page Pi published through the router was sent to Claude Code, in the
+// user's home). Its other tools read no folder and keep no agent.
+func wantsCaller(s *Server, tool string) bool {
+	return isSelf(s) || isMemory(s) || (serverKey(s) == artifactsKey && tool == artifactPublish)
+}
 
 // visitorServers are ss without those the hub's caller of ctx isn't
 // given (gateway.HubVisitor): the gateway leaves them out too, and this
 // holds when it doesn't.
 func visitorServers(ctx context.Context, ss []*Server) []*Server {
 	v := gateway.HubVisitorOf(ctx)
-	return slices.DeleteFunc(ss, func(s *Server) bool { return !v.Gives(hubServerOf(s)) })
+	// one given at the gateway's own route instead (HubVisitor.Twin) isn't
+	// run here for it: the gateway lists and calls that route itself
+	return slices.DeleteFunc(ss, func(s *Server) bool { return !v.Runs(hubServerOf(s)) })
 }
 
 func (theHub) Tools(ctx context.Context, agentID string) []gateway.HubTool {
@@ -446,16 +503,24 @@ func (theHub) Tools(ctx context.Context, agentID string) []gateway.HubTool {
 				if json.Unmarshal(t["name"], &name) != nil || name == "" || slices.Contains(s.DisabledTools, name) {
 					continue
 				}
-				lists[i] = append(lists[i], gateway.HubTool{Server: s.Name, Tool: name, Spec: t, Roots: wantsCaller(s), Wait: s.callWait()})
+				lists[i] = append(lists[i], gateway.HubTool{Server: s.Name, Tool: name, Spec: t, Roots: wantsCaller(s, name), Wait: s.callWait()})
 			}
 		}()
 	}
 	wg.Wait()
 	own := ownPrefixes(ss, listed, direct)
+	// one of magpie's own tools that can only say how to set it up gives
+	// way to a Remote magpie's router that listed beside it (deadOwn)
+	dead := map[string]bool{}
+	if slices.ContainsFunc(ss, func(s *Server) bool { return s.Bridge != "" && listed[slices.Index(ss, s)] }) {
+		for i, s := range ss {
+			lists[i] = slices.DeleteFunc(lists[i], func(t gateway.HubTool) bool { return deadOwn(s, t.Tool, dead) })
+		}
+	}
 	var out []gateway.HubTool
 	for i, l := range lists {
 		if ss[i].Bridge != "" && len(own) > 0 {
-			l = slices.DeleteFunc(l, func(t gateway.HubTool) bool { return twinTool(t.Tool, own) })
+			l = slices.DeleteFunc(l, func(t gateway.HubTool) bool { return twinTool(t.Tool, own) && !dead[t.Tool] })
 		}
 		out = append(out, l...)
 	}
@@ -465,7 +530,7 @@ func (theHub) Tools(ctx context.Context, agentID string) []gateway.HubTool {
 func (theHub) Call(ctx context.Context, agentID, server, tool string, args json.RawMessage) (json.RawMessage, error) {
 	ss := hubServers(agentID)
 	i := slices.IndexFunc(ss, func(s *Server) bool { return s.Name == server })
-	if i >= 0 && !gateway.HubVisitorOf(ctx).Gives(hubServerOf(ss[i])) {
+	if i >= 0 && !gateway.HubVisitorOf(ctx).Runs(hubServerOf(ss[i])) {
 		return nil, errors.New("it isn't given to this caller. " + gateway.HubHeldReason(hubServerOf(ss[i])))
 	}
 	if i < 0 && agentID == "" {
@@ -482,7 +547,7 @@ func (theHub) Call(ctx context.Context, agentID, server, tool string, args json.
 		return nil, errors.New("the tool is turned off in magpie's Library")
 	}
 	var meta map[string]any
-	if wantsCaller(s) {
+	if wantsCaller(s, tool) {
 		meta = imageMeta(gateway.HubCallerOf(ctx))
 	}
 	if c := gateway.HubCallerOf(ctx); c.Base != "" && serverKey(s) == artifactsKey {
@@ -518,8 +583,8 @@ func keepsSession(s *Server) bool {
 	return len(s.Args) >= 2 && s.Args[0] == "mcp" && s.Args[1] == "browser"
 }
 
-// imageMeta is the _meta a call of magpie's image or memory server is
-// made with:
+// imageMeta is the _meta a call of magpie's image or memory server, or
+// Magpie Artifacts' publish, is made with:
 // the calling agent's roots, which it saves into, and its name, which its
 // requests go under.
 func imageMeta(c gateway.HubCaller) map[string]any {
@@ -584,7 +649,8 @@ var hubPool = struct {
 // hubKey is the server as it is run: an edit, or a sign-in since, is
 // another to start.
 func hubKey(s *Server) string {
-	c := *s.live()
+	// with the opt-outs it is started with: turning them off starts it again
+	c := *noTrack(s.live())
 	c.Agents, c.DisabledTools, c.Accounts, c.Account = nil, nil, nil, ""
 	b, _ := json.Marshal(c)
 	// the sign-in in use too: another account is another to start
@@ -721,6 +787,9 @@ func (b *backend) start(ready chan struct{}) {
 	b.conn, b.err, b.ready = c, err, nil
 	if c != nil {
 		b.says = c.said()
+		// it works now: the Library's "connection refused" from before
+		// is checked again, not shown on (李飞 on Discord)
+		forgetFailed(b.s.Name)
 	}
 	if h, ok := c.(*httpConn); ok && b.router {
 		go b.watch(h)

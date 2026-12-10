@@ -251,20 +251,20 @@ func TestGatewayBackupModelWindows(t *testing.T) {
 	old := allowances
 	allowances = func(string) map[string]provider.Allowance { return map[string]provider.Allowance{"me": a} }
 	t.Cleanup(func() { allowances = old })
-	got, wg := weighRouted(provider.Provider{}, cs, "", provider.Chat)
+	got, wg := weighRouted(provider.Provider{}, cs, "", provider.Chat, false)
 	if got[0].model != "opus" || weighed(cs[0], p, wg, false, provider.Chat).Backup != true || weighed(cs[1], p, wg, false, provider.Chat).Backup {
 		t.Fatalf("per-model classification: %+v, %+v", got, wg.backup)
 	}
 	// One model's expiring budget promotes only that model of the account.
 	a = provider.Allowance{{Used: 50, Span: 7 * 24 * time.Hour, Model: "sonnet", Resets: now.Add(120 * time.Hour)}, {Used: 70, Span: 7 * 24 * time.Hour, Model: "opus", Resets: now.Add(20 * time.Hour)}}
-	_, wg = weighRouted(provider.Provider{}, cs, "", provider.Chat)
+	_, wg = weighRouted(provider.Provider{}, cs, "", provider.Chat, false)
 	if !weighed(cs[0], p, wg, false, provider.Chat).Backup || weighed(cs[1], p, wg, false, provider.Chat).Backup {
 		t.Fatalf("per-model promotion: %+v", wg.backup)
 	}
 	// Other routings preserve their ordering and omit the Smart trace flag.
 	for _, routing := range []string{provider.Ordered, provider.Pace, provider.LeastUsed} {
 		p.Routing = routing
-		_, wg = weighRouted(p, cs, "", provider.Chat)
+		_, wg = weighRouted(p, cs, "", provider.Chat, false)
 		if weighed(cs[0], p, wg, false, provider.Chat).Backup {
 			t.Fatalf("%s exposed Smart backup", routing)
 		}

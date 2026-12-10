@@ -371,6 +371,12 @@ func Unique(ms []Model) []Model {
 		if len(k.Via) == 0 {
 			k.Via = m.Via
 		}
+		if k.Local == "" {
+			k.Local = m.Local
+		}
+		if !k.CardsTold {
+			k.Cards, k.CardsTold = m.Cards, m.CardsTold
+		}
 		if k.Prefers == "" {
 			k.Prefers = m.Prefers
 		}
@@ -1074,6 +1080,15 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 			(slices.Contains(outs, "embeddings") || slices.Contains(outs, "embedding")) {
 			serves = ServesEmbedding
 		}
+		// another magpie's row marked for one of those APIs
+		// (provider.ServingHeader): its TTS and ASR models, which no id
+		// rule here may know (Hank on Discord), as it serves them
+		if headers["X-Magpie-Drawers"] != "" {
+			switch r.Kind {
+			case ServesEmbedding, ServesRerank, ServesSpeech, ServesTranscription:
+				drawer, films, serves = false, false, r.Kind
+			}
+		}
 		switch strings.ToLower(r.Type) {
 		case "embedding", "embeddings":
 			drawer, films, serves = false, false, ServesEmbedding
@@ -1176,8 +1191,16 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 			m.MaxContext = int(n)
 		}
 		kimiFacts(&m, r)
+		if images, ok := r.SupportsImages.(bool); ok && m.ImageInput == nil {
+			m.ImageInput, m.Images = &images, images
+		}
 		m.Free = m.Free || goFree(r.Go)
 		m.Via = slices.Clip(r.Via)
+		m.Local = localLogo(r.Local)
+		m.PickedOnly = r.PickedOnly && (drawer || films)
+		if r.Cards != nil {
+			m.Cards, m.CardsTold = cardPaths(r.Cards), true
+		}
 		if p := EndpointAPIs([]string{r.Prefers}); len(p) == 1 {
 			m.Prefers = p[0]
 		}
@@ -1255,6 +1278,9 @@ type liveModel struct {
 	// {"input_modalities":[…],"output_modalities":[…]}), or a flat string
 	// array (["text","image"]); any odd value mustn't lose the whole list
 	Modalities liveModalities `json:"modalities"`
+	// a boolean image input flag (WorkBuddy2API Panel's list has it),
+	// read only when no input kinds were listed
+	SupportsImages any `json:"supports_images"`
 	// what Volcengine Ark's list says a model is for: "LLM",
 	// "VideoGeneration", "ImageGeneration"…
 	Domain string `json:"domain"`
@@ -1278,8 +1304,12 @@ type liveModel struct {
 	Label string `json:"magpie_label"`
 	// the provider serving the model there, the first in a chain of
 	// magpies (Model.By)
-	By   string `json:"magpie_by"`
-	Kind string `json:"kind"`
+	By string `json:"magpie_by"`
+	// the logo of the server on one of that magpie's user's computers
+	// that runs the model there (Model.Local); any, as an odd value
+	// mustn't lose the whole list
+	Local any    `json:"magpie_local"`
+	Kind  string `json:"kind"`
 	// how another magpie searches the web for the model: "native" or
 	// "magpie" (Model.WebSearch)
 	WebSearch string `json:"web_search"`
@@ -1295,6 +1325,12 @@ type liveModel struct {
 	// the magpies another magpie's model passes through to its vendor,
 	// itself last (magpie_via.go)
 	Via []string `json:"magpie_via"`
+	// an image or video model another magpie's Automatic never picks
+	// (Model.PickedOnly)
+	PickedOnly bool `json:"magpie_picked_only"`
+	// the provider paths there of a routing group's members (Model.Cards);
+	// nil when that magpie didn't say
+	Cards []string `json:"magpie_cards"`
 	// the path another magpie asks the model on best (magpie_prefers): its
 	// provider's own best API for it, or a routing group's
 	// (provider.PreferredEndpoint), which native_endpoints, in the order
@@ -1341,6 +1377,21 @@ type liveModel struct {
 	// hy4-flash-free), which Go serves with every window used up (#7496).
 	// Raw, as an odd value mustn't lose the whole list
 	Go json.RawMessage `json:"go"`
+}
+
+// localLogo is a list's magpie_local as kept: a logo's name ("ollama",
+// "mlx-serve"), or "generic" for a value that says a server of the user's
+// runs the model but names no logo this magpie can draw by; "" when the
+// list says none.
+func localLogo(v any) string {
+	s, _ := v.(string)
+	if s = strings.TrimSpace(s); s == "" {
+		return ""
+	}
+	if len(s) > 48 || strings.Trim(s, "abcdefghijklmnopqrstuvwxyz0123456789-") != "" {
+		return "generic"
+	}
+	return s
 }
 
 // goFree says OpenCode Go's word on a model (liveModel's Go) is that its
@@ -1488,31 +1539,40 @@ func targetAPIs(target string) []string {
 // Decorate fills in names and reasoning levels for live models from the
 // catalog's entry for the same id, keeping the live order.
 func Decorate(live []Model, known []Model) []Model {
-	byID := make(map[string]Model, len(known))
-	var bySame map[string]Model
-	for _, m := range known {
-		byID[m.ID] = m
+	// known's models by index, not copied whole into the maps: each list
+	// of hundreds copied every model twice, 640 MB of what a live magpie
+	// allocated in two hours
+	byID := make(map[string]int32, len(known))
+	var bySame map[string]int32
+	for i, m := range known {
+		byID[m.ID] = int32(i)
+	}
+	find := func(ix map[string]int32, id string) (Model, bool) {
+		if i, ok := ix[id]; ok {
+			return known[i], true
+		}
+		return Model{}, false
 	}
 	out := make([]Model, 0, len(live))
 	fallback := make([]string, len(live))
 	for i, m := range live {
-		k, ok := byID[m.ID]
+		k, ok := find(byID, m.ID)
 		if i := strings.LastIndexByte(m.ID, '/'); !ok && i >= 0 {
-			k, ok = byID[m.ID[i+1:]] // a gateway's "deepseek/deepseek-chat"
+			k, ok = find(byID, m.ID[i+1:]) // a gateway's "deepseek/deepseek-chat"
 		}
 		if !ok && len(known) > 0 {
 			// the same model under another spelling (SameModel): Ark's
 			// list says glm-5-3-flash-260828 where its plan's catalog
 			// says glm-5.3-flash. Of several, the first known.
 			if bySame == nil {
-				bySame = make(map[string]Model, len(known))
-				for _, x := range known {
+				bySame = make(map[string]int32, len(known))
+				for j, x := range known {
 					if _, dup := bySame[SameModel(x.ID)]; !dup {
-						bySame[SameModel(x.ID)] = x
+						bySame[SameModel(x.ID)] = int32(j)
 					}
 				}
 			}
-			k, ok = bySame[SameModel(m.ID)]
+			k, ok = find(bySame, SameModel(m.ID))
 		}
 		if ok {
 			if m.Name == "" || m.Name == m.ID {

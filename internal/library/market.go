@@ -1,6 +1,7 @@
 package library
 
 import (
+	"context"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
@@ -403,17 +404,24 @@ var homepages = map[string]string{
 	"figma-desktop":   "https://developers.figma.com/docs/figma-mcp-server/local-server-installation/",
 }
 
-func init() {
-	for i := range featured {
-		m := &featured[i]
-		if m.Homepage == "" {
-			m.Homepage = homepages[m.ID]
+var featuredOnce sync.Once
+
+// featuredServers initializes featured's derived homepage, inputs and address
+// index on first use rather than on every CLI launch.
+func featuredServers() []MarketServer {
+	featuredOnce.Do(func() {
+		for i := range featured {
+			m := &featured[i]
+			if m.Homepage == "" {
+				m.Homepage = homepages[m.ID]
+			}
+			if m.Inputs == nil {
+				m.Inputs = []Input{}
+			}
+			m.addrs = addrsOf(m.Homepage, m.server.URL, packageOf(&m.server))
 		}
-		if m.Inputs == nil {
-			m.Inputs = []Input{}
-		}
-		m.addrs = addrsOf(m.Homepage, m.server.URL, packageOf(&m.server))
-	}
+	})
+	return featured
 }
 
 // registryURL is the MCP Registry's; a variable for tests.
@@ -437,7 +445,7 @@ func readPopular(b []byte) []MarketServer {
 	}
 	out := []MarketServer{}
 	seen := map[string]bool{}
-	for _, m := range featured {
+	for _, m := range featuredServers() {
 		seen[serverKey(&m.server)] = true
 	}
 	for i := range snap {
@@ -494,10 +502,10 @@ func MarketServers(q string) ([]MarketServer, error) {
 	var err error
 	switch {
 	case q == "":
-		add(featured)
+		add(featuredServers())
 		add(popularServers())
 	case addr != "":
-		add(pick(featured))
+		add(pick(featuredServers()))
 		add(pick(popularServers()))
 		var found []MarketServer
 		found, err = searchAt(raw, addr)
@@ -506,7 +514,7 @@ func MarketServers(q string) ([]MarketServer, error) {
 		found, ferr := searchWords(q)
 		err = ferr
 		var ranked []scored
-		for _, list := range [][]MarketServer{featured, found, popularServers()} {
+		for _, list := range [][]MarketServer{featuredServers(), found, popularServers()} {
 			for _, m := range list {
 				if score, ok := marketScore(m, q); ok {
 					ranked = append(ranked, scored{m: m, score: score})
@@ -986,8 +994,9 @@ func githubOwner(u string) string {
 }
 
 func marketServer(id string) (MarketServer, bool) {
-	if i := slices.IndexFunc(featured, func(m MarketServer) bool { return m.ID == id }); i >= 0 {
-		return featured[i], true
+	fs := featuredServers()
+	if i := slices.IndexFunc(fs, func(m MarketServer) bool { return m.ID == id }); i >= 0 {
+		return fs[i], true
 	}
 	list := popularServers()
 	if i := slices.IndexFunc(list, func(m MarketServer) bool { return m.ID == id }); i >= 0 {
@@ -999,13 +1008,14 @@ func marketServer(id string) (MarketServer, bool) {
 	return m, ok
 }
 
-// InstallServer adds a market server to the library, filled in with values
-// (by input key), and gives it to the agents named — to every agent that can
-// have it when none are.
-func InstallServer(id string, values map[string]string, agents []string) (*Result, error) {
+// filledServer is the market server id as adding it makes it: magpie's
+// own command put in, and filled in with values (by input key); strict
+// refuses one with a value it needs left out. The check reads this one
+// (ScanMarketServer), so it sees what would be added.
+func filledServer(id string, values map[string]string, strict bool) (MarketServer, Server, error) {
 	m, ok := marketServer(id)
 	if !ok {
-		return nil, fmt.Errorf("the market has no server %s; search for it again", id)
+		return m, Server{}, fmt.Errorf("the market has no server %s; search for it again", id)
 	}
 	s := m.server
 	s.Args = slices.Clone(s.Args)
@@ -1021,8 +1031,8 @@ func InstallServer(id string, values map[string]string, agents []string) (*Resul
 	for _, in := range m.Inputs {
 		v := strings.TrimSpace(values[in.Key])
 		if v == "" {
-			if in.Required {
-				return nil, fmt.Errorf("%s needs %s", m.Title, in.Label)
+			if in.Required && strict {
+				return m, Server{}, fmt.Errorf("%s needs %s", m.Title, in.Label)
 			}
 			continue
 		}
@@ -1044,6 +1054,17 @@ func InstallServer(id string, values map[string]string, agents []string) (*Resul
 		case "arg":
 			s.Args = append(s.Args, expand(v))
 		}
+	}
+	return m, s, nil
+}
+
+// InstallServer adds a market server to the library, filled in with values
+// (by input key), and gives it to the agents named — to every agent that can
+// have it when none are.
+func InstallServer(id string, values map[string]string, agents []string) (*Result, error) {
+	m, s, err := filledServer(id, values, true)
+	if err != nil {
+		return nil, err
 	}
 	if agents == nil && m.OptIn {
 		agents = []string{}
@@ -1088,7 +1109,7 @@ func serverIcon(l *Library, s *Server) string {
 		return own
 	}
 	k := serverKey(s)
-	for _, m := range featured {
+	for _, m := range featuredServers() {
 		if serverKey(&m.server) == k {
 			return m.Icon
 		}
@@ -1103,7 +1124,7 @@ func serverIcon(l *Library, s *Server) string {
 		}
 		return u
 	}
-	for _, m := range featured {
+	for _, m := range featuredServers() {
 		if strings.EqualFold(m.ID, s.Name) {
 			return m.Icon
 		}
@@ -1129,7 +1150,7 @@ var registryOwners = sync.OnceValue(func() []registryOwner {
 		return nil
 	}
 	shown, icons := map[string]string{}, map[string]bool{}
-	for _, m := range slices.Concat(featured, popularServers()) {
+	for _, m := range slices.Concat(featuredServers(), popularServers()) {
 		if _, ok := shown[serverKey(&m.server)]; !ok {
 			shown[serverKey(&m.server)] = m.Icon
 		}
@@ -1207,7 +1228,7 @@ func publisherIcon(s *Server) string {
 // after; "" for the rest.
 func serverAbout(s *Server) string {
 	k := serverKey(s)
-	for _, m := range featured {
+	for _, m := range featuredServers() {
 		if serverKey(&m.server) == k {
 			return m.Description
 		}
@@ -1225,7 +1246,7 @@ func serverAbout(s *Server) string {
 		}
 	}
 	seenServers.Unlock()
-	for _, m := range featured {
+	for _, m := range featuredServers() {
 		if strings.EqualFold(m.ID, s.Name) {
 			return m.Description
 		}
@@ -1569,21 +1590,18 @@ func SkillsAbout(ids []string) map[string]string {
 // and gives it to the agents named — to every agent that can have skills
 // when none are.
 func InstallMarketSkill(source, id string, agents []string) (*Result, error) {
-	if !repoRe.MatchString(source) {
-		return nil, fmt.Errorf("%s isn't a GitHub repository", source)
-	}
-	// only this skill's folder, when the repository is too big to
-	// download whole (#2794)
-	p, err := cachedProbeFor(source, id)
+	return InstallMarketSkillCtx(context.Background(), source, id, agents)
+}
+
+// InstallMarketSkillCtx is InstallMarketSkill whose download ctx stops;
+// once the library's change begins it goes on.
+func InstallMarketSkillCtx(ctx context.Context, source, id string, agents []string) (*Result, error) {
+	p, i, err := marketSkillCandidate(ctx, source, id)
 	if err != nil {
 		return nil, err
 	}
-	i := slices.IndexFunc(p.Candidates, func(c Candidate) bool { return c.Name == id })
-	if i < 0 {
-		i = slices.IndexFunc(p.Candidates, func(c Candidate) bool { return lastPart(c.Path) == id })
-	}
-	if i < 0 {
-		return nil, fmt.Errorf("%s has no skill %s any more", source, id)
+	if !dlInstalling(ctx) {
+		return nil, ErrCancelled
 	}
 	if agents == nil {
 		for _, t := range Targets() {
@@ -1596,6 +1614,29 @@ func InstallMarketSkill(source, id string, agents []string) (*Result, error) {
 	// offered as new by a check, beside it
 	path := p.Candidates[i].Path
 	return installChange(func(l *Library, in *installed) error { return installFrom(l, p, []string{path}, agents, false, in) })
+}
+
+// marketSkillCandidate is the market skill id of the GitHub repository source,
+// as its probe found it: the probe is shared by the check and the install
+// for its 15 minutes, so what was checked is what is installed.
+func marketSkillCandidate(ctx context.Context, source, id string) (*Probe, int, error) {
+	if !repoRe.MatchString(source) {
+		return nil, 0, fmt.Errorf("%s isn't a GitHub repository", source)
+	}
+	// only this skill's folder, when the repository is too big to
+	// download whole (#2794)
+	p, err := cachedProbeFor(ctx, source, id)
+	if err != nil {
+		return nil, 0, err
+	}
+	i := slices.IndexFunc(p.Candidates, func(c Candidate) bool { return c.Name == id })
+	if i < 0 {
+		i = slices.IndexFunc(p.Candidates, func(c Candidate) bool { return lastPart(c.Path) == id })
+	}
+	if i < 0 {
+		return nil, 0, fmt.Errorf("%s has no skill %s any more", source, id)
+	}
+	return p, i, nil
 }
 
 // ---- icons ------------------------------------------------------------------
@@ -1636,7 +1677,7 @@ func offered(u string) bool {
 	if !strings.HasPrefix(u, "https://") {
 		return false
 	}
-	if slices.ContainsFunc(featured, func(m MarketServer) bool { return m.Icon == u }) || slices.ContainsFunc(popularServers(), func(m MarketServer) bool { return m.Icon == u }) {
+	if slices.ContainsFunc(featuredServers(), func(m MarketServer) bool { return m.Icon == u }) || slices.ContainsFunc(popularServers(), func(m MarketServer) bool { return m.Icon == u }) {
 		return true
 	}
 	if avatar(u) {

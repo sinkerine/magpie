@@ -674,7 +674,9 @@ func (s *Server) postDecideSent(ctx context.Context, p provider.Provider, model 
 		return decided{}, err
 	}
 	via := p.DecideVia()
-	body = provider.DecideAsk(via, model, body)
+	// a key the vendor turns away (Google's option ids of at most 128
+	// characters) goes renamed, and its answer comes back under it
+	body, names := provider.DecideAskNamed(via, model, body)
 	// a Mistral Vibe key's ask billed to its Vibe month (mistral_vibe.go)
 	body = p.VibeAttributed(ctx, u, body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
@@ -686,6 +688,9 @@ func (s *Server) postDecideSent(ctx context.Context, p provider.Provider, model 
 	if p.IsRemoteMagpie() {
 		req.Header.Set("User-Agent", "magpie/"+Version)
 		passOnCaller(ctx, req)
+		if err := passOnHold(ctx, req, p); err != nil {
+			return decided{}, err
+		}
 	}
 	p.DecideHeaders(req.Header)
 	if via == provider.ViaVercelEval {
@@ -705,6 +710,9 @@ func (s *Server) postDecideSent(ctx context.Context, p provider.Provider, model 
 	defer res.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	status, b := provider.DecideResult(via, res.StatusCode, b)
+	if status < 300 {
+		b = names.Answer(b)
+	}
 	return decided{sent: req, body: body, status: status, answer: b, header: res.Header}, nil
 }
 

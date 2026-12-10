@@ -8,7 +8,9 @@
 //   - the author of an issue or PR such a group names, "(#4532)" (looked up
 //     by credits-cli.mjs; a lookup that fails names nobody);
 //   - a commit's GitHub author and Co-authored-by names other than the
-//     maintainer's and bots';
+//     maintainer's and bots', under the GitHub account their noreply
+//     address names, or the one GitHub ties their own address to
+//     (unlinked, credits-cli.mjs commitLogins);
 //   - the reporter a body's sentence names: "Reported on X by
 //     @niyezaimenglima: …", "Reported by 教父 on Discord.", "Requested by
 //     ssharpcc on X.", "…; reported by FiendSaws.", "Reported by OldSuns,
@@ -369,6 +371,21 @@ function noreply(email) {
 
 export function refKey(r) { return `${r.repo}#${r.n}`; }
 
+// A commit's author or co-author written with their own address, not
+// GitHub's noreply one, carries no login. GitHub knows the account an
+// address is verified on and names it on the commit (as the web page's
+// avatar does), so credits-cli.mjs asks it (commitLogins) for the people
+// unlinked() lists, and credit() takes the answers as commitLogins, by
+// authorKey. Without that, "如是 <their address>" and the GitHub login
+// MiFaZhan were two people on the wall. The key is only ever held in
+// memory: no address is written out.
+export const authorKey = (name, email) => `${lower(String(name || "").trim())}\n${lower(String(email || "").trim())}`;
+export function unlinked(c) {
+  if (c.parents != null && c.parents >= 2) return [];
+  return [{ name: c.author, email: c.email }, ...(c.coauthors || []).map(coName)]
+    .filter((p) => p.email && human(p.name, p.email) && !noreply(p.email) && !MAINTAINERS.includes(lower(String(p.name).trim())));
+}
+
 // excluded: maintainer, bots, the people who asked to be left off
 function left(name, exclude) {
   const k = lower(name);
@@ -394,9 +411,16 @@ const coName = (c) => (typeof c === "string" ? { name: c, email: "" } : c);
 // that name (credits-cli.mjs discordJoins). It takes a credit on Discord
 // or on no platform, under that name or the one contributors-same.txt
 // lists it under.
+// commitLogins: Map or object of authorKey(name, address) → the login
+// GitHub names for a commit's author or co-author (see unlinked).
 // Returns an array beside commits, each [{ key, name, via, github }].
-export function credit(commits, { issueAuthors = {}, exclude = [], xAccounts = {}, same = {}, discord = {} } = {}) {
+export function credit(commits, { issueAuthors = {}, exclude = [], xAccounts = {}, same = {}, discord = {}, commitLogins = {} } = {}) {
   const authorOf = issueAuthors instanceof Map ? (k) => issueAuthors.get(k) : (k) => issueAuthors[k];
+  const cl = commitLogins instanceof Map ? (k) => commitLogins.get(k) : (k) => (Object.hasOwn(commitLogins, k) ? commitLogins[k] : undefined);
+  const ghOf = (name, email) => {
+    const l = noreply(email) || (email ? cl(authorKey(name, email)) || "" : "");
+    return l && !BOT.test(l) ? l : "";
+  };
   const sameOf = same instanceof Map ? (k) => same.get(k) : (k) => (Object.hasOwn(same, k) ? same[k] : undefined);
   const dOf = discord instanceof Map ? (k) => discord.get(k) : (k) => (Object.hasOwn(discord, k) ? discord[k] : undefined);
   const onDiscord = (name) => dOf(lower(name)) || dOf(lower(sameOf(lower(name)) || "")) || "";
@@ -414,7 +438,7 @@ export function credit(commits, { issueAuthors = {}, exclude = [], xAccounts = {
     for (const n of parsed[i].names) if (n.sure) known.add(lower(n.name));
     for (const r of parsed[i].refs) { const a = authorOf(refKey(r)); if (a) known.add(lower(a)); }
     if (human(c.author, c.email)) known.add(lower(c.author));
-    const gh = noreply(c.email);
+    const gh = ghOf(c.author, c.email);
     if (gh) known.add(lower(gh));
     for (const co of (c.coauthors || []).map(coName)) if (human(co.name, co.email)) known.add(lower(co.name));
   });
@@ -451,8 +475,8 @@ export function credit(commits, { issueAuthors = {}, exclude = [], xAccounts = {
       if (a && !BOT.test(a)) add(a, "GitHub", a);
     }
     if (c.parents == null || c.parents < 2) {
-      if (human(c.author, c.email)) add(c.author, "GitHub", noreply(c.email));
-      for (const co of (c.coauthors || []).map(coName)) if (human(co.name, co.email)) add(co.name, "GitHub", noreply(co.email));
+      if (human(c.author, c.email)) add(c.author, "GitHub", ghOf(c.author, c.email));
+      for (const co of (c.coauthors || []).map(coName)) if (human(co.name, co.email)) add(co.name, "GitHub", ghOf(co.name, co.email));
     }
     return [...people.values()];
   });
@@ -533,9 +557,9 @@ export function what(subject) {
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const WORDS = {
-  en: { name: "Who", led: "What came of it, newest first", more: (n) => `${n} more`, none: "The list isn't available right now.", find: "Find a name", one: "1 person", many: "{n} people" },
-  zh: { name: "谁", led: "带来的改动，新的在前", more: (n) => `还有 ${n} 项`, none: "名单暂时无法显示。", find: "查找名字", one: "1 人", many: "{n} 人" },
-  ja: { name: "誰が", led: "そこから生まれた変更（新しい順）", more: (n) => `ほか ${n} 件`, none: "一覧は今は表示できません。", find: "名前で探す", one: "1 人", many: "{n} 人" },
+  en: { name: "Who", led: "What came of it, newest first", more: (n) => `${n} more`, none: "The list isn't available right now.", find: "Find a name", one: "1 person", many: "{n} people", count: (n) => (n === 1 ? "1 change" : `${n} changes`) },
+  zh: { name: "谁", led: "带来的改动，新的在前", more: (n) => `还有 ${n} 项`, none: "名单暂时无法显示。", find: "查找名字", one: "1 人", many: "{n} 人", count: (n) => `${n} 项改动` },
+  ja: { name: "誰が", led: "そこから生まれた変更（新しい順）", more: (n) => `ほか ${n} 件`, none: "一覧は今は表示できません。", find: "名前で探す", one: "1 人", many: "{n} 人", count: (n) => `${n} 件の変更` },
 };
 const SHOWN = 3;
 const PART = 40;
@@ -620,18 +644,31 @@ export function anchors(people) {
 // the field stays hidden). A row's data-k holds what else finds it besides
 // its name: the GitHub login, the X account that login's profile names and
 // the Discord names joined to it (discordNames).
+// A row's number beside the name is how many changes it lists (count),
+// and the rows go most first; people with as many keep contributors.json's
+// order, the most recently credited first. A row's id doesn't depend on
+// its place (anchors).
+export function count(p) {
+  return (p.releases || []).reduce((s, r) => s + (r.what || []).length, 0);
+}
+
 export function renderWall(data, lang) {
   const w = WORDS[lang] || WORDS.en;
-  const people = data && Array.isArray(data.people) ? data.people : [];
-  if (!people.length) return `<p>${esc(w.none)}</p>`;
+  const given = data && Array.isArray(data.people) ? data.people : [];
+  if (!given.length) return `<p>${esc(w.none)}</p>`;
   const xOf = new Map(Object.entries((data && data.xAccounts) || {}).map(([l, h]) => [lower(l), handlesOf(h)]));
   const dOf = new Map(Object.entries((data && data.discordNames) || {}).map(([l, h]) => [lower(l), handlesOf(h)]));
-  const ids = anchors(people);
+  const idOf = anchors(given);
+  const order = given.map((p, i) => ({ i, n: count(p) })).sort((a, b) => b.n - a.n || a.i - b.i);
+  const people = order.map((o) => given[o.i]);
+  const ids = order.map((o) => idOf[o.i]);
   const plugins = (data && data.plugins) || {};
   const line = (r) => { const k = mark(r.v, plugins); return r.what.map((t) => `<li><a href="${esc(k.href)}"><code>${esc(k.text)}</code></a> ${esc(t)}</li>`).join(""); };
   const rows = people.map((p, i) => {
     const href = p.github ? `https://github.com/${encodeURIComponent(p.github)}` : p.x ? `https://x.com/${encodeURIComponent(p.x)}` : "";
     const name = href ? `<a href="${href}">${esc(p.name)}</a>` : esc(p.name);
+    const n = order[i].n;
+    const tally = n ? ` <span class="cw-count" title="${esc(w.count(n))}">${n}</span>` : "";
     const via = (p.via || []).length ? `<br><span class="cw-via">${p.via.map(esc).join(" · ")}</span>` : "";
     const also = [];
     for (const k of [p.github, ...((p.github && xOf.get(lower(p.github))) || []), ...((p.github && dOf.get(lower(p.github))) || [])]) if (k && lower(k) !== lower(p.name) && !also.includes(lower(k))) also.push(lower(k));
@@ -650,7 +687,7 @@ export function renderWall(data, lang) {
     const head = items.slice(0, SHOWN).map(line).join("");
     const rest = items.slice(SHOWN);
     const more = rest.length ? `<details><summary>${esc(w.more(rest.length))}</summary><ul>${rest.map(line).join("")}</ul></details>` : "";
-    return `<tr id="${esc(ids[i])}"${also.length ? ` data-k="${esc(also.join(" "))}"` : ""}><td><div class="cw-who">${pic}<div><b>${name}</b>${title ? `<br><span class="cw-t">${esc(title)}</span>` : ""}${via}</div></div></td><td><ul>${head}</ul>${more}</td></tr>`;
+    return `<tr id="${esc(ids[i])}"${also.length ? ` data-k="${esc(also.join(" "))}"` : ""}><td><div class="cw-who">${pic}<div><b>${name}</b>${tally}${title ? `<br><span class="cw-t">${esc(title)}</span>` : ""}${via}</div></div></td><td><ul>${head}</ul>${more}</td></tr>`;
   });
   // The rows go in parts of PART, each its own table (same columns, fixed
   // layout) under content-visibility: auto, so the browser lays out, paints
@@ -662,7 +699,7 @@ export function renderWall(data, lang) {
   for (let i = 0; i < rows.length; i += PART) {
     let h = 0;
     for (const p of people.slice(i, i + PART)) {
-      const n = (p.releases || []).reduce((s, r) => s + (r.what || []).length, 0);
+      const n = count(p);
       h += 24 + Math.max(58, Math.min(n, SHOWN) * 46 + (n > SHOWN ? 22 : 0));
     }
     const head = i ? "" : `<thead><tr><th>${esc(w.name)}</th><th>${esc(w.led)}</th></tr></thead>`;

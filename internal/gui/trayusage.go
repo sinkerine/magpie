@@ -38,14 +38,9 @@ func trayUsageEvery() time.Duration {
 	return time.Duration(settings.Shared().TrayUsageEvery) * time.Minute
 }
 
-// trayCardID names a card for settings.TrayUsage: its provider, and the
-// account when there is one, as two of one vendor can be signed in.
-func trayCardID(q provider.SubscriptionQuota) string {
-	if q.User == "" {
-		return q.Provider
-	}
-	return q.Provider + "|" + q.User
-}
+// trayCardID names a card for settings.TrayUsages: provider.QuotaCardID,
+// its provider and the account, or a key's fingerprint (#9103).
+func trayCardID(q provider.SubscriptionQuota) string { return provider.QuotaCardID(q) }
 
 // trayWindows are the windows a card's text shows: those that stop the
 // account (not on-demand spending, nor one that counts a single model's
@@ -224,12 +219,38 @@ func sameTrayWindow(a, b provider.QuotaWindow) bool {
 // none was chosen or none chosen is among cs now, so a card is never left
 // empty.
 func trayShownKinds(cs []trayChoice, kinds []string) []string {
+	kinds = trayKindsNow(cs, kinds)
 	for _, c := range cs {
 		if slices.Contains(kinds, c.kind) {
 			return kinds
 		}
 	}
 	return nil
+}
+
+// trayKindsNow is kinds with a pick saved by a window's name alone, when
+// its span wasn't told ("name:month"), as the kind that window has now
+// that it is (OpenCode Go's month, #8594), so the user's pick still holds.
+func trayKindsNow(cs []trayChoice, kinds []string) []string {
+	var out []string
+	for i, k := range kinds {
+		n, ok := strings.CutPrefix(k, "name:")
+		if !ok || slices.ContainsFunc(cs, func(c trayChoice) bool { return c.kind == k }) {
+			continue
+		}
+		j := slices.IndexFunc(cs, func(c trayChoice) bool { return strings.ToLower(strings.TrimSpace(c.w.Name)) == n })
+		if j < 0 {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(kinds)
+		}
+		out[i] = cs[j].kind
+	}
+	if out == nil {
+		return kinds
+	}
+	return out
 }
 
 // withTrayKinds is qs with each window the menu bar can show named by its
@@ -304,6 +325,16 @@ func trayCardText(lang string, q provider.SubscriptionQuota, now time.Time, left
 		if c.extra && !picked {
 			continue // shown nowhere unless picked
 		}
+		if w.NotReadSince != nil {
+			// started again since the reading kept for it: what it holds
+			// now is unknown, so no figure, not "100% left" (plugins#1923)
+			if kinds == nil || picked {
+				short = append(short, "—")
+			}
+			at := w.NotReadSince.In(settings.Location()).Format(trayText(lang, "Jan 2 15:04"))
+			long = append(long, trayWindowName(lang, w.Name)+" "+trayText(lang, "reset at %s, not read since", at))
+			continue
+		}
 		used := math.Max(0, math.Min(100, w.Used))
 		n := int(math.Round(used))
 		word := "%s used"
@@ -342,6 +373,11 @@ func trayCardText(lang string, q provider.SubscriptionQuota, now time.Time, left
 	// what is left on it, as the card's line under its rings says it
 	for _, w := range q.Windows {
 		if w.Balance == nil {
+			continue
+		}
+		if said := strings.TrimSpace(w.BalanceText); said != "" {
+			// in the plugin's own words, as its card says it (#9532)
+			long = append(long, trayWindowName(lang, w.Name)+" "+said)
 			continue
 		}
 		amt := strconv.FormatFloat(math.Round(*w.Balance*100)/100, 'f', -1, 64)
@@ -454,7 +490,7 @@ func trayNotAsked(lang string, cards []provider.SubscriptionQuota) []provider.Su
 }
 
 // trayAskedOnly is the tooltip's line for a card whose usage magpie reads
-// only when the user refreshes it (agy-cli's, provider.UsageReadWhenAsked)
+// only when the user refreshes it (agy-cli's and agy-tui's, provider.UsageReadWhenAsked)
 // and hasn't read yet.
 const trayAskedOnly = "magpie reads its usage only when you refresh it"
 
@@ -758,7 +794,12 @@ func trayPick(cards []provider.SubscriptionQuota, ids []string, now time.Time) [
 			}
 			continue
 		}
-		if i := slices.IndexFunc(cards, func(q provider.SubscriptionQuota) bool { return trayCardID(q) == id }); i >= 0 {
+		// or a key's card by the name an older magpie kept it by (#9103),
+		// unless its fingerprint is kept too (ticked again in Settings,
+		// which lists the old id as its own row): one cell, not two
+		if i := slices.IndexFunc(cards, func(q provider.SubscriptionQuota) bool {
+			return trayCardID(q) == id || provider.QuotaCardWas(q) == id && !slices.Contains(ids, trayCardID(q))
+		}); i >= 0 {
 			out = append(out, cards[i])
 		}
 	}
@@ -769,6 +810,26 @@ func trayPick(cards []provider.SubscriptionQuota, ids []string, now time.Time) [
 // ("claude|*") rather than naming one: with several accounts, the one the
 // gateway is sending to is the one worth watching, whichever it is now.
 const trayInUse = "|*"
+
+// trayServedGap is the least time between two reads of the menu bar's
+// cards that another account answering starts. Under "rotate" or "usage"
+// nearly every answer is another account's (~3.4 a second with 12 in
+// flight), and each read put the image up again on the main thread
+// (4 to 11ms on mote), where every window's frames are committed: each
+// window hitched as requests ended (unscientific-9 on Discord).
+const trayServedGap = 2 * time.Second
+
+// trayServedWait says whether another account answering is to read the
+// cards again (run), only when one of ids follows the account in use, and
+// how long to wait first, since is how long ago they were last read: a
+// switch after a quiet spell is shown at once (#1516), a run of them once
+// every trayServedGap.
+func trayServedWait(ids []string, since time.Duration) (run bool, wait time.Duration) {
+	if !slices.ContainsFunc(ids, func(id string) bool { return strings.HasSuffix(id, trayInUse) }) {
+		return false, 0
+	}
+	return true, max(trayServedGap-since, 0)
+}
 
 // trayInUseAccount is the account of an agent's the gateway goes to first;
 // a var for tests.

@@ -15,9 +15,11 @@ import (
 // Quotas is what is left everywhere magpie can ask: the signed-in
 // subscriptions' windows, the plans bought with a key, and the keys'
 // balances, as the Usage page shows them. The vendors are asked at once;
-// what doesn't answer before ctx ends comes back with an error.
+// what doesn't answer before ctx ends comes back with an error. A read on
+// a timer (ReadEvery) another read has covered, or one kept only
+// (KeptOnly), gives what was read last instead (quota_clock.go).
 func Quotas(ctx context.Context) []SubscriptionQuota {
-	subs, plans, balances := quotas(ctx)
+	subs, plans, balances := quotas(timedRead(ctx, time.Now()))
 	return cardsServed(subs, plans, balances, LastServed())
 }
 
@@ -48,7 +50,7 @@ func InProviderOrder(qs []SubscriptionQuota) []SubscriptionQuota {
 // wait waits on; no key's balance is asked for.
 func Allotted(ctx context.Context) []SubscriptionQuota {
 	plans, subs := seatCards(PlanQuotas(ctx), SubscriptionUsage(ctx))
-	return append(withAccountNames(subs), plans...)
+	return append(withAccountNames(subs), withKeyNames(plans)...)
 }
 
 func quotas(ctx context.Context) (subs, plans, balances []SubscriptionQuota) {
@@ -59,7 +61,8 @@ func quotas(ctx context.Context) (subs, plans, balances []SubscriptionQuota) {
 	go func() { p <- PlanQuotas(ctx) }()
 	go func() { r <- RemoteCards(ctx) }()
 	plans, subs = seatCards(<-p, SubscriptionUsage(ctx))
-	subs, balances = WithImageLane(withAccountNames(subs), time.Now()), <-b
+	subs, balances = WithImageLane(withAccountNames(subs), time.Now()), withKeyNames(<-b)
+	plans = withKeyNames(plans)
 	// a remote magpie's cards, each after this computer's of its kind
 	for _, q := range <-r {
 		switch q.Kind {
@@ -139,7 +142,12 @@ type QuotaSpan struct {
 	Used      float64    `json:"used"`
 	Remaining float64    `json:"remaining"`
 	ResetsAt  *time.Time `json:"resetsAt,omitempty"`
-	Display   string     `json:"display,omitempty"` // the vendor's own count, "1.2k / 3k"
+	// NotReadSince: the window has started again at this reset since the
+	// reading kept for it was made, and nothing has read it since
+	// (QuotaWindow.NotReadSince). Used is then 0 and Remaining 100 as
+	// routing goes by, not a reading.
+	NotReadSince *time.Time `json:"notReadSince,omitempty"`
+	Display      string     `json:"display,omitempty"` // the vendor's own count, "1.2k / 3k"
 	// Text: the window is its Display alone, Used and Remaining no
 	// reading (QuotaWindow.Text)
 	Text bool `json:"text,omitempty"`
@@ -163,6 +171,12 @@ type QuotaSpan struct {
 	// Balance is how much is left in Unit, a prepaid wallet's reading
 	// (QuotaWindow.Balance, #3950): Used and Remaining are then no share.
 	Balance *float64 `json:"balance,omitempty"`
+	// BalanceText is the plugin's own words for Balance
+	// (QuotaWindow.BalanceText, #9532)
+	BalanceText string `json:"balanceText,omitempty"`
+	// Marker is where the meter draws its plugin's line
+	// (QuotaWindow.Marker, #9314)
+	Marker *float64 `json:"marker,omitempty"`
 	// Spent is what magpie counted such a wallet spending since
 	// SpentSince, its period's first reading (QuotaWindow.Spent, #5770).
 	Spent      *float64   `json:"spent,omitempty"`
@@ -172,10 +186,19 @@ type QuotaSpan struct {
 	// set, else left out.
 	Holds    *WindowHolds `json:"holds,omitempty"`
 	HoldsWhy string       `json:"holdsWhy,omitempty"`
+	// Spend and SpendWhy are its whole in money from magpie's spend
+	// against the share's fall (QuotaWindow.Spend)
+	Spend    *WindowSpend `json:"spend,omitempty"`
+	SpendWhy string       `json:"spendWhy,omitempty"`
 	// Aside: using the window up doesn't stop the account
 	// (QuotaWindow.Aside): WorkBuddy's plan and extra credits beside its
 	// Total credits, which does
 	Aside bool `json:"aside,omitempty"`
+	// Credits: the account goes on past the window once it is used up, on
+	// credits it holds (QuotaWindow.Credits): a ChatGPT account's bought
+	// credits, a Kiro account's bonus credits. Used at 100 then doesn't
+	// mean the account has stopped.
+	Credits bool `json:"credits,omitempty"`
 	// Group: a quota group the user named on a custom provider
 	// (QuotaWindow.Group); its name is theirs, not a window's to translate
 	Group bool `json:"group,omitempty"`
@@ -196,7 +219,17 @@ func QuotaReport(ctx context.Context, now time.Time) []Quota {
 // KeptQuotaReport is QuotaReport from what was last read (CachedCards),
 // asking no vendor: for a status line, which Claude Code runs again on
 // every message (#1997), so it must neither wait for a read nor start one.
-func KeptQuotaReport(now time.Time) []Quota {
+func KeptQuotaReport(now time.Time) []Quota { return keptQuotaReport(now, true) }
+
+// KeptQuotaLines is KeptQuotaReport without each window's whole
+// (ReckonHolds): what a status line draws. The whole is a pass over a
+// week of the usage log, priced call by call: 37 ms and 3 MB on Windows
+// for 60k calls. Codex reads its shown thread's status line every second,
+// and magpie's server asks again every 5 seconds, for figures it never
+// shows.
+func KeptQuotaLines(now time.Time) []Quota { return keptQuotaReport(now, false) }
+
+func keptQuotaReport(now time.Time, holds bool) []Quota {
 	var subs, plans, balances []SubscriptionQuota
 	for _, q := range CachedCards(now) {
 		switch q.Kind {
@@ -208,12 +241,18 @@ func KeptQuotaReport(now time.Time) []Quota {
 			subs = append(subs, q)
 		}
 	}
-	return withServed(quotaReport(subs, plans, balances, now), LastServed())
+	subs, plans, balances = withKeyNames(subs), withKeyNames(plans), withKeyNames(balances)
+	return withServed(cardsReport(subs, plans, balances, now, holds), LastServed())
 }
 
 // quotaReport assembles the cards from readings the tests feed directly.
 func quotaReport(subs, plans, balances []SubscriptionQuota, now time.Time) []Quota {
-	if ReckonHolds != nil { // one pass over the log for every card
+	return cardsReport(subs, plans, balances, now, true)
+}
+
+// cardsReport is quotaReport, each window's whole told only with holds.
+func cardsReport(subs, plans, balances []SubscriptionQuota, now time.Time, holds bool) []Quota {
+	if holds && ReckonHolds != nil { // one pass over the log for every card
 		all := ReckonHolds(slices.Concat(subs, plans, balances), now)
 		ns, np := len(subs), len(plans)
 		subs, plans, balances = all[:ns], all[ns:ns+np], all[ns+np:]
@@ -229,9 +268,9 @@ func quotaReport(subs, plans, balances []SubscriptionQuota, now time.Time) []Quo
 			// a pool's own windows stand in for the models' drawing on it,
 			// as the usage page shows them
 			for _, w := range PooledWindows(q.Windows) {
-				s := QuotaSpan{Unlimited: w.Unlimited, Name: w.Name, Used: w.Used, Remaining: max(0, 100-w.Used), ResetsAt: w.ResetsAt, Display: w.Display, Text: w.Text, Lane: w.Lane,
-					Amount: w.Amount, Limit: w.Limit, Unit: w.Unit, Pool: w.Pool, RunsOutAt: w.RunsOutAt, RunsOut: w.RunsOut, Outlasts: w.Outlasts, Balance: w.Balance,
-					Spent: w.Spent, SpentSince: w.SpentSince, Holds: w.Holds, HoldsWhy: w.HoldsWhy, Aside: w.Aside, Group: w.Group}
+				s := QuotaSpan{Unlimited: w.Unlimited, Name: w.Name, Used: w.Used, Remaining: max(0, 100-w.Used), ResetsAt: w.ResetsAt, NotReadSince: w.NotReadSince, Display: w.Display, Text: w.Text, Lane: w.Lane,
+					Amount: w.Amount, Limit: w.Limit, Unit: w.Unit, Pool: w.Pool, RunsOutAt: w.RunsOutAt, RunsOut: w.RunsOut, Outlasts: w.Outlasts, Balance: w.Balance, BalanceText: w.BalanceText, Marker: w.Marker,
+					Spent: w.Spent, SpentSince: w.SpentSince, Holds: w.Holds, HoldsWhy: w.HoldsWhy, Spend: w.Spend, SpendWhy: w.SpendWhy, Aside: w.Aside, Credits: w.Credits, Group: w.Group}
 				if s.ResetsAt == nil && w.ResetSecs > 0 {
 					t := now.Add(time.Duration(w.ResetSecs) * time.Second)
 					s.ResetsAt = &t
@@ -259,6 +298,16 @@ func BalanceText(b float64, unit string) string {
 		whole = "-" + whole
 	}
 	return strings.TrimSpace(whole+" "+unit) + " left"
+}
+
+// WalletText is a wallet window's figure as it is said: the plugin's own
+// words for it when it gave them (QuotaWindow.BalanceText, #9532), else
+// BalanceText's.
+func WalletText(b float64, unit, said string) string {
+	if said = strings.TrimSpace(said); said != "" {
+		return said
+	}
+	return BalanceText(b, unit)
 }
 
 // ResetClock is when a window starts again, on the clock: "14:30" today,

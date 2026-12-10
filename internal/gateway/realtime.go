@@ -269,6 +269,8 @@ func (s *Server) realtime(w http.ResponseWriter, r *http.Request) {
 	if sp := up.Subprotocol(); sp != "" {
 		accept = []string{sp}
 	}
+	// Capture the interval before the upgrade lets the client proceed
+	keyCheck := realtimeKeyCheck
 	client, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: accept})
 	if err != nil {
 		up.Close(websocket.StatusGoingAway, "")
@@ -289,7 +291,7 @@ func (s *Server) realtime(w http.ResponseWriter, r *http.Request) {
 	// its limit is spent (keyLimited let it in while it had some left)
 	if keyWho := access.Caller(r.Context()); keyWho.KeyID != "" {
 		go func() {
-			t := time.NewTicker(realtimeKeyCheck)
+			t := time.NewTicker(keyCheck)
 			defer t.Stop()
 			for {
 				select {
@@ -441,6 +443,10 @@ func (s *Server) dialRealtime(ctx context.Context, r *http.Request, p provider.P
 	if p.IsRemoteMagpie() {
 		req.Header.Set("User-Agent", "magpie/"+Version)
 		passOnCaller(dctx, req)
+		if err := passOnHold(dctx, req, p); err != nil {
+			cancel()
+			return nil, http.StatusForbidden, err
+		}
 	}
 	// OpenAI's beta Realtime API asks for its header
 	if v := r.Header.Get("OpenAI-Beta"); v != "" {

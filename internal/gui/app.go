@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
+	"errors"
 	"io/fs"
 	"log"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/events"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/applog"
 	"github.com/yetone/magpie/internal/autostart"
 	"github.com/yetone/magpie/internal/ccswitchlink"
 	"github.com/yetone/magpie/internal/gateway"
@@ -163,6 +165,9 @@ func (h *host) MainShown() bool { return application.InvokeSyncWithResult(h.main
 // Import opens the window on an import link, for the user to confirm.
 func (h *host) Import(link string) {
 	view, ok := groupView(link, time.Now())
+	if !ok {
+		view, ok = libView(link, time.Now())
+	}
 	if !ok {
 		view, ok = pluginView(link, time.Now())
 	}
@@ -401,6 +406,11 @@ func Run(version string, showMain bool, link string) error {
 	// a restart magpie made by itself: back as it was, taking no focus
 	// (quiet_restart.go)
 	quiet, minimised := takeQuietRestart()
+	// a plain open with Show window when magpie opens Off: the tray icon
+	// alone, as at login
+	if plainOpenInTray(showMain, PlainOpen, quiet, settings.Shared()) {
+		showMain = false
+	}
 	quietShow.Store(quiet && showMain)
 	quietMinimised.Store(quiet && showMain && minimised)
 	// before the first webview, which opens WebKit's data where programName says
@@ -471,6 +481,9 @@ func Run(version string, showMain bool, link string) error {
 		// leaves both to it: the failover goes on through the new one, and
 		// so do the threads.
 		OnShutdown: func() {
+			// a quit that never finishes is told from a crash (applog)
+			applog.Quitting()
+			defer applog.Ended("quit")
 			unhookNoActivate()
 			stopEfficiencyMode()
 			stopServing()
@@ -482,8 +495,16 @@ func Run(version string, showMain bool, link string) error {
 			updates.install(false)
 		},
 		// Wails exits on some webview errors; say why before it does.
-		ErrorHandler: func(err error) { webView2Failed(h.app, err) },
+		ErrorHandler: func(err error) {
+			webView2Failed(h.app, err)
+			if fatal := (*application.FatalError)(nil); errors.As(err, &fatal) {
+				applog.Ended("Wails exits on the error above")
+			}
+		},
 	})
+	// past a second launch, which Wails ends inside New: this run is the
+	// app, and keeps a marker while it runs (applog.Running)
+	applog.Running()
 	// Windows without the WebView2 runtime can make no window: Wails would
 	// exit on the first, with nothing on screen to say why (#1806). The
 	// reader is told in a box of Windows' own instead, and the launch ends.
@@ -545,11 +566,12 @@ func Run(version string, showMain bool, link string) error {
 	// the menu in the page's language, relabelled when that changes (#301)
 	labels := trayMenuLabels(trayLang(settings.Shared().Lang, systemLang), version, "", pausedNow())
 	menu := h.app.NewMenu()
-	open := menu.Add(labels.open).OnClick(func(*application.Context) { h.ShowMain("") })
-	menu.AddSeparator()
+	items := layTrayMenu(menu, labels)
+	open, pause, ver, restart, quit := items.open, items.pause, items.version, items.restart, items.quit
+	open.OnClick(func(*application.Context) { h.ShowMain("") })
 	// the gateway paused, or resumed, without quitting (gatewaypause.go);
 	// what couldn't be done opens the window on Settings, which says it
-	pause := menu.Add(labels.pause).OnClick(func(*application.Context) {
+	pause.OnClick(func(*application.Context) {
 		go func() {
 			var r pauseJSON
 			if pausedNow() {
@@ -563,10 +585,7 @@ func Run(version string, showMain bool, link string) error {
 			}
 		}()
 	})
-	menu.AddSeparator()
-	ver := menu.Add(labels.version).SetEnabled(false)
 	var ready string // the version waiting for a restart; on the main thread
-	restart := menu.Add(labels.restart)
 	restart.OnClick(func(*application.Context) {
 		// the window comes back if it was open; the tray alone if not
 		if updates.json().State != "ready" {
@@ -588,7 +607,7 @@ func Run(version string, showMain bool, link string) error {
 		}
 		updates.restartAsked(now)
 	})
-	quit := menu.Add(labels.quit).OnClick(func(*application.Context) { go h.AskQuit() })
+	quit.OnClick(func(*application.Context) { go h.AskQuit() })
 	relabel := func() {
 		l := trayMenuLabels(trayLang(settings.Shared().Lang, systemLang), version, ready, pausedNow())
 		if waiting, b := updates.waitingFor(); waiting && ready != "" {
@@ -998,6 +1017,24 @@ const uninstallView = "settings&tab=about&uninstall=1"
 // a restart to update comes back where it was asked for.
 var OpenView string
 
+// PlainOpen: magpie was opened with no arguments, as the Finder, the Dock,
+// the Start menu, a desktop entry or another app's updater opens it, not
+// by `magpie gui` (magpie's own restart with its window up), at login
+// (`magpie tray`) or for a view. Such an open shows the window unless
+// Show window when magpie opens is Off (plainOpenInTray).
+var PlainOpen bool
+
+// plainOpenInTray says whether this start, asked to show the window,
+// shows the tray icon alone instead: a plain open with Settings › General
+// › Advanced › Show window when magpie opens Off (settings.OpenInTray;
+// Alex on Discord, whose updater opens magpie again after each update).
+// A restart magpie made by itself (quiet) comes back as it was, and an
+// open for a tab or Uninstall shows it. Asked after runningAlready, so
+// opening magpie again while it runs still shows the running one's window.
+func plainOpenInTray(showMain, plain, quiet bool, s settings.Settings) bool {
+	return showMain && plain && !quiet && s.OpenInTray && OpenView == "" && !OpenUninstall
+}
+
 // Started is called once the app has started, by when Wails handles SIGINT
 // and SIGTERM itself (it starts listening as it runs, before the app is
 // said to have started); until then a signal is magpie's to handle.
@@ -1159,4 +1196,24 @@ func (h *host) placePanel() {
 func (h *host) hidePanel() {
 	hideWebview(h.panel)
 	go omarchy.StopClicks()
+}
+
+// trayMenuItems are the tray menu's lines, as layTrayMenu lays them out.
+type trayMenuItems struct{ open, pause, version, restart, quit *application.MenuItem }
+
+// layTrayMenu lays out the tray menu in l's words: open, pause, then the
+// version with its restart, then quit. Quit is a group of its own: right
+// under "Restart to Update" with no line between, a click meant for the
+// update quit magpie instead (258a14 on X).
+func layTrayMenu(menu *application.Menu, l trayLabels) trayMenuItems {
+	var it trayMenuItems
+	it.open = menu.Add(l.open)
+	menu.AddSeparator()
+	it.pause = menu.Add(l.pause)
+	menu.AddSeparator()
+	it.version = menu.Add(l.version).SetEnabled(false)
+	it.restart = menu.Add(l.restart)
+	menu.AddSeparator()
+	it.quit = menu.Add(l.quit)
+	return it
 }
